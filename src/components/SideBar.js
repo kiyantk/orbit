@@ -12,7 +12,6 @@ import {
   faMagnifyingGlass,
   faMap,
   faPanorama,
-  faPenToSquare,
   faPhotoFilm,
   faPlus,
   faShuffle,
@@ -259,15 +258,6 @@ const SideBar = ({
           >
             <FontAwesomeIcon icon={faPlus} />
             <span className="tooltip">New Memory</span>
-          </button>
-          <button
-            className={`side-bar-btn ${memoryMode === "edit" ? "side-bar-active" : ""}`}
-            onClick={() =>
-              switchMemoryMode(memoryMode !== "edit" ? "edit" : null)
-            }
-          >
-            <FontAwesomeIcon icon={faPenToSquare} />
-            <span className="tooltip">Edit a Memory</span>
           </button>
         </div>
       )}

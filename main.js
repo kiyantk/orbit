@@ -2693,15 +2693,7 @@ ipcMain.handle(
         countriesRaw.flatMap(c => normalizeCountries(c))
       )
     ];
-    const tags = db
-      .prepare(
-        `
-      SELECT id, name
-      FROM tags
-      WHERE media_ids IS NOT NULL AND json_array_length(media_ids) > 0
-    `,
-      )
-      .all();
+    const tags = db.prepare("SELECT id, name FROM tags").all();
     const lenses = db
       .prepare(
         "SELECT DISTINCT lens_model FROM files WHERE lens_model IS NOT NULL",

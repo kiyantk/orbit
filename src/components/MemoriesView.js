@@ -2,8 +2,8 @@ import { faArrowRight } from "@fortawesome/free-solid-svg-icons";
 import { FontAwesomeIcon } from "@fortawesome/react-fontawesome";
 import React, { useState, useEffect, useRef, useCallback, useMemo } from "react";
 import { Grid } from "react-virtualized";
-import { SnackbarProvider, enqueueSnackbar } from "notistack";
 import Popup from "./Popup";
+import MemoryContextMenu from "./MemoryContextMenu";
 import "react-virtualized/styles.css";
 
 const MEMORY_CARD_SIZE = 200;
@@ -193,7 +193,7 @@ const MemoriesView = ({
   memoryLayout,
   onCountChange,
 }) => {
-  const [selectedTab, setSelectedTab] = useState("Years");
+  const [selectedTab, setSelectedTab] = useState("Custom");
   const [years, setYears] = useState([]);
   const [months, setMonths] = useState([]);
   const [trips, setTrips] = useState([]);
@@ -201,6 +201,7 @@ const MemoriesView = ({
   const [loading, setLoading] = useState(true);
   const [customMemories, setCustomMemories] = useState([]);
   const [onThisDay, setOnThisDay] = useState([]);
+  const [contextMenu, setContextMenu] = useState(null);
 
   const currentMemoryCount =
     selectedTab === "All"
@@ -236,6 +237,7 @@ const MemoriesView = ({
     quickAddQuery: "",
     existing: null,
   });
+  const isEditingMemory = newMemory.id != null;
 
   const gridRef = useRef(null);
   const [gridSize, setGridSize] = useState({ width: 0, height: 0 });
@@ -276,6 +278,8 @@ const MemoriesView = ({
   };
 
   useEffect(() => {
+    if (memoryMode !== "new") return;
+    setContextMenu(null);
     setSelectedTab("Custom");
     setNewMemory({
       title: "",
@@ -284,11 +288,7 @@ const MemoriesView = ({
       quickAddQuery: "",
       existing: null,
     });
-    if (memoryMode === "new") setShowAddMemory(true);
-    if (memoryMode === "edit") {
-      setShowAddMemory(false);
-      enqueueSnackbar(`Click on a memory to edit it`);
-    }
+    setShowAddMemory(true);
   }, [memoryMode]);
 
   // --- FETCHING DATA ---
@@ -411,29 +411,47 @@ const MemoriesView = ({
     setLoading(false);
   };
 
-  const openCustomMemory = useCallback(async (memory) => {
-    if (memoryMode !== "edit") {
-      if (memory.total > 0) onViewMemory(memory.selection);
-      return;
-    }
+  const openCustomMemory = useCallback((memory) => {
+    if (memory.total > 0) onViewMemory(memory.selection);
+  }, [onViewMemory]);
 
-    const result = await window.electron.ipcRenderer.invoke("memory:get-details", {
-      id: memory.id,
-    });
-    if (!result?.success) {
-      console.error("Failed to load memory details:", result?.error);
-      return;
+  const loadCustomMemory = async (memory) => {
+    try {
+      const result = await window.electron.ipcRenderer.invoke("memory:get-details", {
+        id: memory.id,
+      });
+      if (!result?.success) throw new Error(result?.error || "Memory not found");
+      const details = result.memory;
+      return {
+        id: details.id,
+        title: details.title ?? "",
+        description: details.description ?? "",
+        color: details.color || "#ffffff",
+        existing: details.mediaIds || [],
+      };
+    } catch (err) {
+      console.error("Failed to load memory details:", err);
+      return null;
     }
-    const details = result.memory;
-    setNewMemory({
-      id: details.id,
-      title: details.title,
-      description: details.description,
-      color: details.color,
-      existing: details.mediaIds,
-    });
+  };
+
+  const handleEditMemory = async (memory) => {
+    const details = await loadCustomMemory(memory);
+    if (!details) return;
+    setNewMemory(details);
     setShowAddMemory(true);
-  }, [memoryMode, onViewMemory]);
+  };
+
+  const handleSelectMedia = async (memory) => {
+    const details = await loadCustomMemory(memory);
+    if (details) onAddMedia(details);
+  };
+
+  const openMemoryContextMenu = (event, memory) => {
+    event.preventDefault();
+    event.stopPropagation();
+    setContextMenu({ x: event.clientX, y: event.clientY, memory });
+  };
 
   // --- DRAG: whole card is the handle ---
   const handleCardMouseDown = useCallback((e, index) => {
@@ -637,6 +655,7 @@ const MemoriesView = ({
               cursor: dragIndex === index ? "grabbing" : "pointer",
             }}
             onMouseDown={(e) => handleCardMouseDown(e, index)}
+            onContextMenu={(event) => openMemoryContextMenu(event, m)}
             onClick={() => {
               if (!drag.current.active) openCustomMemory(m);
             }}
@@ -740,6 +759,7 @@ const MemoriesView = ({
                 className="memory-box"
                 style={getMemoryBoxStyle(m.thumbnails)}
                 onClick={() => openCustomMemory(m)}
+                onContextMenu={(event) => openMemoryContextMenu(event, m)}
               >
                 <div
                   className="memory-color"
@@ -852,6 +872,7 @@ const MemoriesView = ({
 
           return (
             <MemoryBox key={key} memoryLayout={memoryLayout} title={title} className="memory-box"
+              onContextMenu={isCustom ? (event) => openMemoryContextMenu(event, data) : undefined}
               style={{ ...style, ...getMemoryBoxStyle(data.thumbnails) }} onClick={openItem}>
               {isCustom && <div className="memory-color" style={{ backgroundColor: data.color }} />}
               <div className="memory-text">
@@ -870,11 +891,10 @@ const MemoriesView = ({
   // --- HANDLE SAVE MEMORY ---
   const handleSaveMemory = async () => {
     try {
-      if (memoryMode === "edit") {
-        await window.electron.ipcRenderer.invoke("update-memory", newMemory);
-      } else {
-        await window.electron.ipcRenderer.invoke("add-memory", newMemory);
-      }
+      const result = await window.electron.ipcRenderer.invoke(
+        isEditingMemory ? "update-memory" : "add-memory", newMemory,
+      );
+      if (!result?.success) throw new Error(result?.error || "Could not save memory");
       setShowAddMemory(false);
       switchMemoryMode(null);
       fetchCustomMemories();
@@ -883,14 +903,12 @@ const MemoriesView = ({
     }
   };
 
-  const handleDeleteMemory = async () => {
-    if (!newMemory.id) return;
+  const handleDeleteMemory = async (memory) => {
     try {
-      await window.electron.ipcRenderer.invoke("delete-memory", {
-        id: newMemory.id,
+      const result = await window.electron.ipcRenderer.invoke("delete-memory", {
+        id: memory.id,
       });
-      setShowAddMemory(false);
-      switchMemoryMode(null);
+      if (!result?.success) throw new Error(result?.error || "Could not delete memory");
       fetchCustomMemories();
     } catch (err) {
       console.error("Failed to delete memory:", err);
@@ -919,7 +937,10 @@ const MemoriesView = ({
                     : ""
                 }`}
                 onClick={() => {
-                  if (memoryMode === null) setSelectedTab(tab);
+                  if (memoryMode === null) {
+                    setContextMenu(null);
+                    setSelectedTab(tab);
+                  }
                 }}
               >
                 <span>{tab}</span>
@@ -944,10 +965,20 @@ const MemoriesView = ({
         </div>
       </div>
 
+      {contextMenu && (
+        <MemoryContextMenu
+          {...contextMenu}
+          onClose={() => setContextMenu(null)}
+          onEdit={handleEditMemory}
+          onSelectMedia={handleSelectMedia}
+          onDelete={handleDeleteMemory}
+        />
+      )}
+
       {/* --- ADD MEMORY POPUP --- */}
       {showAddMemory && (
         <Popup
-          title={memoryMode === "edit" ? "Edit Memory" : "Add New Memory"}
+          title={isEditingMemory ? "Edit Memory" : "Add New Memory"}
           actions={[
             {
               label: "Cancel",
@@ -957,28 +988,8 @@ const MemoriesView = ({
                 switchMemoryMode(null);
               },
             },
-            ...(memoryMode === "edit"
-              ? [
-                  {
-                    label: "Delete",
-                    kind: "danger",
-                    onClick: handleDeleteMemory,
-                    style: { borderRadius: "0px" },
-                  },
-                  {
-                    label: "Select Media",
-                    kind: "primary",
-                    onClick: () => {
-                      setShowAddMemory(false);
-                      switchMemoryMode(null);
-                      onAddMedia(newMemory);
-                    },
-                    style: { borderRadius: "0px" },
-                  },
-                ]
-              : []),
             {
-              label: memoryMode === "edit" ? "Save Changes" : "Add Memory",
+              label: isEditingMemory ? "Save Changes" : "Add Memory",
               kind: "primary",
               onClick: handleSaveMemory,
             },
@@ -1014,7 +1025,7 @@ const MemoriesView = ({
             />
           </div>
 
-          {memoryMode !== "edit" && (
+          {!isEditingMemory && (
             <div className="quick-add-ui">
               <label>Quick Add</label>
               <div className="filter-row">
@@ -1084,7 +1095,6 @@ const MemoriesView = ({
         </Popup>
       )}
 
-      <SnackbarProvider maxSnack={1} />
     </div>
   );
 };

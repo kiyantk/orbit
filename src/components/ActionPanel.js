@@ -579,7 +579,6 @@ const ActionPanel = ({
   const [searchBy, setSearchBy] = useState(DEFAULT_SEARCH.searchBy);
   const [searchTerm, setSearchTerm] = useState(DEFAULT_SEARCH.searchTerm);
   const [prevActionPanelKey, setPrevActionPanelKey] = useState(actionPanelKey);
-  const skipNextApplyRef = useRef(false);
 
   const [shuffleSettings, setShuffleSettings] = useState(
     DEFAULT_SHUFFLE_SETTINGS,
@@ -623,7 +622,10 @@ const ActionPanel = ({
     ages: [],
   });
 
-  const explore = useFilterState(activeFilters || EMPTY_FILTERS);
+  const explore = useFilterState({ ...EMPTY_FILTERS, ...activeFilters });
+  const setExploreFilters = explore.setFilters;
+  const syncedExploreFiltersRef = useRef(explore.filters);
+  const previousExploreFiltersRef = useRef(explore.filters);
   const shuffle = useFilterState(activeShuffleFilters || EMPTY_FILTERS);
   const map = useFilterState(activeMapFilters || EMPTY_FILTERS);
   const relevanceSearchActive = Boolean(
@@ -639,15 +641,26 @@ const ActionPanel = ({
   // ── Fetch options ──────────────────────────────────────────────────────────
 
   useEffect(() => {
+    if (!["filter", "shuffle-filter", "map-filter"].includes(type)) return;
+    let cancelled = false;
+
     async function fetchOptions() {
-      const opts = await window.electron.ipcRenderer.invoke("fetch-options", {
-        birthDate: settings?.birthDate ?? null,
-        hiddenFolders: settings?.hiddenFolders,
-      });
-      setOptions(opts);
+      try {
+        const [opts, tags] = await Promise.all([
+          window.electron.ipcRenderer.invoke("fetch-options", {
+            birthDate: settings?.birthDate ?? null,
+            hiddenFolders: settings?.hiddenFolders,
+          }),
+          window.electron.ipcRenderer.invoke("tags:get-all"),
+        ]);
+        if (!cancelled) setOptions({ ...opts, tags: tags || [] });
+      } catch (err) {
+        if (!cancelled) console.error("Failed to fetch filter options:", err);
+      }
     }
     fetchOptions();
-  }, [settings, actionPanelKey]);
+    return () => { cancelled = true; };
+  }, [settings, actionPanelKey, type, activeView]);
 
   // ── Sync default sort from settings ───────────────────────────────────────
 
@@ -667,8 +680,6 @@ const ActionPanel = ({
       } else if (activeFilters?.searchBy && activeFilters?.searchTerm) {
         setSearchBy(activeFilters.searchBy);
         setSearchTerm(activeFilters.searchTerm);
-      } else if (activeFilters) {
-        explore.setFilters((prev) => ({ ...prev, ...activeFilters }));
       }
     } else if (activeView === "shuffle") {
       if (activeShuffleFilters)
@@ -682,27 +693,23 @@ const ActionPanel = ({
   }, [activeView]);
 
   useEffect(() => {
-    if (activeFilters?.ids === undefined) return;
+    if (activeView !== "explore") return;
+
+    const nextFilters = { ...EMPTY_FILTERS, ...activeFilters };
     // Smart/text result IDs are search state. Keeping them out of the filter
     // panel prevents a later filter edit from reviving a cleared search.
-    if (activeFilters?._smartSearch || activeFilters?._textSearch) return;
+    if (activeFilters?._smartSearch || activeFilters?._textSearch) {
+      nextFilters.ids = null;
+    }
+    [
+      "sortBy", "sortOrder", "searchBy", "searchTerm",
+      "_smartSearch", "_smartScores", "_textSearch", "_textMatches", "_similarTo",
+    ].forEach((key) => delete nextFilters[key]);
 
-    skipNextApplyRef.current = true;
-
-    explore.setFilters((prev) => ({
-      ...(activeFilters?._similarTo ? EMPTY_FILTERS : prev),
-      ids: activeFilters.ids,
-    }));
-
-    queueMicrotask(() => {
-      skipNextApplyRef.current = false;
-    });
-  }, [
-    activeFilters?.ids,
-    activeFilters?._similarTo,
-    activeFilters?._smartSearch,
-    activeFilters?._textSearch,
-  ]);
+    // Reflect applied filters without submitting them back to Explorer.
+    syncedExploreFiltersRef.current = nextFilters;
+    setExploreFilters(nextFilters);
+  }, [activeFilters, activeView, setExploreFilters]);
 
   // ── Poll embedding status when search panel is open ───────────────────────
 
@@ -758,11 +765,11 @@ const ActionPanel = ({
     if (typeRef.current === "sort") onApply({ sortBy, sortOrder });
   }, [sortBy, sortOrder]);
   useEffect(() => {
+    const changed = explore.filters !== previousExploreFiltersRef.current;
+    previousExploreFiltersRef.current = explore.filters;
+    if (!changed) return;
     if (typeRef.current !== "filter") return;
-    if (skipNextApplyRef.current) {
-      skipNextApplyRef.current = false;
-      return;
-    }
+    if (explore.filters === syncedExploreFiltersRef.current) return;
     onApply(explore.filters);
   }, [explore.filters]);
   useEffect(() => {

@@ -454,6 +454,12 @@ const App = () => {
     setPreviewPanelKey(previewPanelKey + 1);
   };
 
+  const handleViewTag = (tag) => {
+    setFilters({ tagId: String(tag.id) });
+    setExplorerScroll(0);
+    setActiveView("explore");
+  };
+
   const handlePersonItemsRemoved = useCallback((itemIds) => {
     const removedIds = new Set(itemIds || []);
     if (!removedIds.size) return;
@@ -609,11 +615,7 @@ const App = () => {
           )}
           {activeView === "tags" && (
             <TagsView
-              onViewTag={(tag) => {
-                setFilters({ tagId: String(tag.id) });
-                setExplorerScroll(0);
-                setActiveView("explore");
-              }}
+              onViewTag={handleViewTag}
               onAddMedia={(tag) => {
                 setExplorerMode({
                   enabled: true,
@@ -760,6 +762,7 @@ const App = () => {
                 {selectedItem ? (
                   <PreviewPanel
                     item={selectedItem}
+                    onViewTag={handleViewTag}
                     isMuted={isMuted}
                     setIsMuted={setIsMuted}
                     forceFullscreen={forceFullscreen}

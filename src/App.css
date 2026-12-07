@@ -3510,7 +3510,8 @@ input[type="checkbox"] {
   font-size: 12px;
 }
 
-.people-context-menu {
+.people-context-menu,
+.memory-context-menu {
   position: fixed;
   z-index: 2000;
   min-width: 180px;
@@ -3522,7 +3523,8 @@ input[type="checkbox"] {
   box-shadow: 0 4px 12px var(--color-shadow);
 }
 
-.people-context-menu button {
+.people-context-menu button,
+.memory-context-menu button {
   width: 100%;
   padding: 6px 12px;
   border: 0;
@@ -3535,9 +3537,15 @@ input[type="checkbox"] {
 }
 
 .people-context-menu button:hover:not(:disabled),
-.people-context-menu button:focus-visible:not(:disabled) {
+.people-context-menu button:focus-visible:not(:disabled),
+.memory-context-menu button:hover,
+.memory-context-menu button:focus-visible {
   outline: 0;
   background: var(--color-surface-selected);
+}
+
+.memory-context-menu .memory-menu-delete {
+  color: var(--color-danger);
 }
 
 .people-context-menu .context-menu-submenu .context-menu-item:hover {

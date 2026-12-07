@@ -222,6 +222,7 @@ const VideoControls = React.forwardRef(function VideoControls(
 
 export default function PreviewPanel({
   item,
+  onViewTag,
   isMuted,
   setIsMuted,
   forceFullscreen,
@@ -1022,7 +1023,12 @@ export default function PreviewPanel({
         {isMetadataVisible("tags") && tags.length > 0 && (
           <MetaRow label="Tags">
             {tags.map((tag) => (
-              <TagPill key={tag.id} tag={tag} style={{ marginRight: 4 }} />
+              <TagPill
+                key={tag.id}
+                tag={tag}
+                onClick={onViewTag ? () => onViewTag(tag) : undefined}
+                style={{ marginRight: 4 }}
+              />
             ))}
           </MetaRow>
         )}

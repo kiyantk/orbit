@@ -1,6 +1,7 @@
 .tag-pill {
   display: inline-flex;
   align-items: center;
+  background-color: var(--tag-color);
 
   padding: 3px 8px;
 
@@ -23,4 +24,19 @@
   /* Make text render sharper */
   -webkit-font-smoothing: auto;
   -moz-osx-font-smoothing: auto;
+}
+
+.tag-pill-clickable {
+  border: 0;
+  font-family: inherit;
+  cursor: pointer;
+}
+
+.tag-pill-clickable:hover,
+.tag-pill-clickable:focus-visible {
+  background-color: var(--tag-hover-color);
+}
+
+.tag-pill-clickable:focus-visible {
+  outline-offset: 2px;
 }

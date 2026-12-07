@@ -56,8 +56,10 @@ const TagPill = ({
   className = "",
   style = {},
   title,
+  onClick,
 }) => {
-  const baseColor = tag.color || "#555";
+  const Component = onClick ? "button" : "span";
+  const baseColor = tag.color || "#555555";
   const luminance = getLuminance(baseColor);
 
   // Light tag => darker border
@@ -71,18 +73,21 @@ const TagPill = ({
     : "#f5f5f5";
 
   return (
-    <span
-      className={`tag-pill ${className}`}
+    <Component
+      type={onClick ? "button" : undefined}
+      onClick={onClick}
+      className={`tag-pill ${onClick ? "tag-pill-clickable" : ""} ${className}`}
       title={title ?? tag.description ?? ""}
       style={{
-        backgroundColor: baseColor,
+        "--tag-color": baseColor,
+        "--tag-hover-color": adjustColor(baseColor, 0.2),
         outlineColor: borderColor,
         color: textColor,
         ...style,
       }}
     >
       {tag.name}
-    </span>
+    </Component>
   );
 };
 
