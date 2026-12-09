@@ -166,6 +166,14 @@ class FacialRecognitionService extends BackgroundIndexer {
   }
 
   listPeoplePage(options = {}) {
+    return this._requestPeopleList("people-list-page", options);
+  }
+
+  listFilePeople(options = {}) {
+    return this._requestPeopleList("people-file-metadata", options);
+  }
+
+  _requestPeopleList(type, options) {
     this.start();
     if (!this._worker) return Promise.reject(new Error("Facial-recognition worker is unavailable."));
 
@@ -177,7 +185,7 @@ class FacialRecognitionService extends BackgroundIndexer {
       rejectRequest = reject;
     });
     this._pendingPeopleListPages.set(requestId, { promise, resolve: resolveRequest, reject: rejectRequest });
-    this._worker.postMessage({ type: "people-list-page", requestId, options });
+    this._worker.postMessage({ type, requestId, options });
     return promise;
   }
 

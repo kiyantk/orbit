@@ -148,8 +148,10 @@ const PeopleView = ({ currentSettings, onViewPerson, onCountChange }) => {
   const [bulkSaving, setBulkSaving] = useState(false);
   const [bulkError, setBulkError] = useState(null);
   const [contextMenu, setContextMenu] = useState(null);
-  const [renamePerson, setRenamePerson] = useState(null);
-  const [renameValue, setRenameValue] = useState("");
+  const [editPerson, setEditPerson] = useState(null);
+  const [personName, setPersonName] = useState("");
+  const [personBirthDate, setPersonBirthDate] = useState("");
+  const personBirthDateInputRef = useRef(null);
   const [splitPerson, setSplitPerson] = useState(null);
   const [personActionSaving, setPersonActionSaving] = useState(false);
   const [faceGridPerson, setFaceGridPerson] = useState(null);
@@ -417,16 +419,20 @@ const PeopleView = ({ currentSettings, onViewPerson, onCountChange }) => {
     }
   }, [load]);
 
-  const openRenamePerson = useCallback((person) => {
+  const openEditPerson = useCallback((person) => {
     setContextMenu(null);
-    setRenamePerson(person);
-    setRenameValue(person.name || "");
+    setRegroupError(null);
+    setEditPerson(person);
+    setPersonName(person.name || "");
+    setPersonBirthDate(person.birthDate || "");
   }, []);
 
-  const saveRenamePerson = useCallback(async () => {
-    if (!renamePerson || !renameValue.trim()) return;
-    if (await managePerson("rename", renamePerson, renameValue)) setRenamePerson(null);
-  }, [managePerson, renamePerson, renameValue]);
+  const saveEditPerson = useCallback(async () => {
+    if (!editPerson || personActionSaving || !personBirthDateInputRef.current?.reportValidity()) return;
+    if (await managePerson("edit", editPerson, { name: personName, birthDate: personBirthDate || null })) {
+      setEditPerson(null);
+    }
+  }, [editPerson, managePerson, personActionSaving, personBirthDate, personName]);
 
   const openSplitPerson = useCallback((person) => {
     setContextMenu(null);
@@ -782,7 +788,7 @@ const PeopleView = ({ currentSettings, onViewPerson, onCountChange }) => {
           person={contextMenu.person}
           disabled={unavailable || personActionSaving}
           onClose={() => setContextMenu(null)}
-          onRename={openRenamePerson}
+          onEdit={openEditPerson}
           onSplit={openSplitPerson}
           onShowSimilar={showSimilarPeople}
           onToggleHidden={togglePersonHidden}
@@ -978,27 +984,50 @@ const PeopleView = ({ currentSettings, onViewPerson, onCountChange }) => {
           </section>
         </div>
       )}
-      {renamePerson && (
+      {editPerson && (
         <Popup
-          title="Rename person"
+          title="Edit person"
           width={440}
           actions={[
-            { label: "Cancel", kind: "secondary", onClick: () => setRenamePerson(null), disabled: personActionSaving },
-            { label: personActionSaving ? "Saving..." : "Save", onClick: saveRenamePerson, disabled: personActionSaving || !renameValue.trim() },
+            { label: "Cancel", kind: "secondary", onClick: () => setEditPerson(null), disabled: personActionSaving },
+            { label: personActionSaving ? "Saving..." : "Save", onClick: saveEditPerson, disabled: personActionSaving },
           ]}
         >
-          <input
-            className="settings-content-input"
-            type="text"
-            value={renameValue}
-            maxLength={128}
-            autoFocus
-            onChange={(event) => setRenameValue(event.target.value)}
-            onKeyDown={(event) => {
-              if (event.key === "Enter") saveRenamePerson();
-            }}
-            aria-label="Person name"
-          />
+          <div className="person-edit-form" onKeyDown={(event) => {
+            if (event.key === "Enter") {
+              event.preventDefault();
+              saveEditPerson();
+            }
+          }}>
+            <label className="person-edit-field" htmlFor="person-edit-name">
+              Name
+              <input
+                id="person-edit-name"
+                className="settings-content-input"
+                type="text"
+                value={personName}
+                maxLength={128}
+                autoFocus
+                disabled={personActionSaving}
+                onChange={(event) => setPersonName(event.target.value)}
+                aria-label="Person name"
+              />
+            </label>
+            <label className="person-edit-field" htmlFor="person-edit-birthdate">
+              Birthdate
+              <input
+                ref={personBirthDateInputRef}
+                id="person-edit-birthdate"
+                className="settings-content-input"
+                type="date"
+                min="0001-01-01"
+                value={personBirthDate}
+                disabled={personActionSaving}
+                onChange={(event) => setPersonBirthDate(event.target.value)}
+              />
+            </label>
+            {regroupError && <p className="people-regroup-error" role="alert">{regroupError}</p>}
+          </div>
         </Popup>
       )}
       {splitPerson && (

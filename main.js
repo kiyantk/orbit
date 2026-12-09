@@ -5661,6 +5661,18 @@ ipcMain.handle("people:list", () => {
   }
 });
 
+ipcMain.handle("people:get-file-metadata", async (_event, { fileId, minimumPhotos, includeHidden } = {}) => {
+  try {
+    if (!resourceManager?.isInstalled("facial-recognition")) return { success: true, data: [] };
+    if (!facialRecognitionService) startFacialRecognitionService();
+    const result = await facialRecognitionService?.listFilePeople({ fileId, minimumPhotos, includeHidden });
+    return { success: true, data: result?.data ?? [] };
+  } catch (error) {
+    console.error("people:get-file-metadata error:", error);
+    return { success: false, error: error.message, data: [] };
+  }
+});
+
 ipcMain.handle("people:list-page", async (_event, { offset, limit, query, includeHidden, minimumPhotos } = {}) => {
   try {
     if (!resourceManager?.isInstalled("facial-recognition")) return { success: true, data: [], total: 0 };

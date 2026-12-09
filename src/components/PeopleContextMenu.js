@@ -2,7 +2,7 @@ import React, { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { FontAwesomeIcon } from "@fortawesome/react-fontawesome";
 import { faArrowRight } from "@fortawesome/free-solid-svg-icons";
 
-const PeopleContextMenu = ({ x, y, person, disabled, onClose, onRename, onSplit, onShowSimilar, onToggleHidden, onViewWith }) => {
+const PeopleContextMenu = ({ x, y, person, disabled, onClose, onEdit, onSplit, onShowSimilar, onToggleHidden, onViewWith }) => {
   const menuRef = useRef(null);
   const [position, setPosition] = useState({ left: x, top: y });
   const [showViewWith, setShowViewWith] = useState(false);
@@ -40,8 +40,8 @@ const PeopleContextMenu = ({ x, y, person, disabled, onClose, onRename, onSplit,
       onMouseLeave={() => setShowViewWith(false)}
     >
       <div style={{ minWidth: 180, maxWidth: 180, padding: "6px 0" }}>
-        <button type="button" role="menuitem" onMouseEnter={() => setShowViewWith(false)} onClick={() => onRename(person)} disabled={disabled}>
-          Rename person
+        <button type="button" role="menuitem" onMouseEnter={() => setShowViewWith(false)} onClick={() => onEdit(person)} disabled={disabled}>
+          Edit person
         </button>
         <button type="button" role="menuitem" onMouseEnter={() => setShowViewWith(false)} onClick={() => onSplit(person)} disabled={disabled || Number(person.faceCount) < 2}>
           Split person

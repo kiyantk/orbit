@@ -12,6 +12,7 @@ import { MapContainer, TileLayer, Marker } from "react-leaflet";
 import "leaflet/dist/leaflet.css";
 import L from "leaflet";
 import TagPill from "./TagPill";
+import PeopleMetadata from "./PeopleMetadata";
 import { isPreviewMetadataFieldVisible } from "./previewMetadata";
 
 delete L.Icon.Default.prototype._getIconUrl;
@@ -1020,6 +1021,9 @@ export default function PreviewPanel({
           visible={isMetadataVisible("id")}
         />
 
+        {isMetadataVisible("people") && (
+          <PeopleMetadata item={item} currentSettings={currentSettings} panelKey={panelKey} />
+        )}
         {isMetadataVisible("tags") && tags.length > 0 && (
           <MetaRow label="Tags">
             {tags.map((tag) => (

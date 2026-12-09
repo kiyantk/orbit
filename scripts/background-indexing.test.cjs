@@ -20,7 +20,7 @@ const vm = require("node:vm");
 const Database = require("better-sqlite3");
 const { BackgroundIndexingCoordinator } = require("../background-indexing");
 const { OCR_INDEX_TABLE } = require("../ocr-schema");
-const { FACE_SCAN_TABLE } = require("../facial-recognition-schema");
+const { FACE_SCAN_TABLE, FACE_PIPELINE_VERSION, FACE_EMBEDDING_VERSION } = require("../facial-recognition-schema");
 
 const tick = () => new Promise((resolve) => setImmediate(resolve));
 const deferred = () => {
@@ -300,4 +300,170 @@ test("worker exits release the wait and restarts stay deferred until the scan fi
   assert.equal(f.workers.length, 5);
   assert.ok(f.services[2]._worker);
   assert.deepEqual(f.errors, []);
+});
+
+function addPerson(f, { fileId = 1, axis = 0, personId: existingPersonId } = {}) {
+  const embedding = new Float32Array(512);
+  embedding[axis] = 1;
+  const faceId = Number(f.db.prepare(`
+    INSERT INTO faces (file_id, box_left, box_top, box_width, box_height, landmarks,
+      detector_confidence, recognition_quality, embedding, embedding_version)
+    VALUES (?, 0.1, 0.1, 0.2, 0.2, ?, 1, 1, ?, ?)
+  `).run(fileId, Buffer.alloc(40), Buffer.from(embedding.buffer), FACE_EMBEDDING_VERSION).lastInsertRowid);
+  const personId = existingPersonId ?? Number(f.db.prepare("INSERT INTO people (cover_face_id) VALUES (?)").run(faceId).lastInsertRowid);
+  f.db.prepare("INSERT INTO face_person_assignments (face_id, person_id) VALUES (?, ?)").run(faceId, personId);
+  return personId;
+}
+
+test("adds optional birthdates to existing people tables without resetting their data", async (t) => {
+  const f = fixture(t);
+  f.db.exec(`
+    CREATE TABLE people (
+      id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT, cover_face_id INTEGER,
+      created_at INTEGER NOT NULL DEFAULT 0, updated_at INTEGER NOT NULL DEFAULT 0,
+      hidden INTEGER NOT NULL DEFAULT 0
+    );
+    CREATE TABLE manual_people (
+      id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT, avatar_face_id INTEGER,
+      created_at INTEGER NOT NULL DEFAULT 0
+    );
+    CREATE TABLE face_index_metadata (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+    INSERT INTO people (id, name) VALUES (7, 'Alex');
+    INSERT INTO manual_people (id, name) VALUES (8, 'Alex');
+  `);
+  f.db.prepare("INSERT INTO face_index_metadata VALUES ('pipeline_version', ?)").run(FACE_PIPELINE_VERSION);
+  await f.start();
+  assert.deepEqual(f.db.prepare("SELECT id, name, birth_date FROM people").all(), [{ id: 7, name: "Alex", birth_date: null }]);
+  assert.deepEqual(f.db.prepare("SELECT id, name, birth_date FROM manual_people").all(), [{ id: 8, name: "Alex", birth_date: null }]);
+  assert.deepEqual(f.errors, []);
+});
+
+test("saves a person's birthdate and returns it after regrouping", async (t) => {
+  const f = fixture(t);
+  f.db.exec("ALTER TABLE files ADD COLUMN width INTEGER; ALTER TABLE files ADD COLUMN height INTEGER;");
+  await f.start();
+  const service = f.services[3];
+  const personId = addPerson(f);
+  await service.managePerson("edit", personId, { name: " Alex ", birthDate: "1992-02-29" });
+  assert.deepEqual(f.db.prepare("SELECT name, birth_date FROM people WHERE id = ?").get(personId), { name: "Alex", birth_date: "1992-02-29" });
+  assert.deepEqual(f.db.prepare("SELECT name, birth_date FROM manual_people").get(), { name: "Alex", birth_date: "1992-02-29" });
+  let page = await service.listPeoplePage();
+  assert.equal(page.data[0].birthDate, "1992-02-29");
+  await service.recluster();
+  page = await service.listPeoplePage();
+  assert.equal(page.total, 1);
+  assert.equal(page.data[0].name, "Alex");
+  assert.equal(page.data[0].birthDate, "1992-02-29");
+  assert.deepEqual(f.errors, []);
+});
+
+test("supports birthdates without names and clearing a saved birthdate", async (t) => {
+  const f = fixture(t);
+  await f.start();
+  const service = f.services[3];
+  const personId = addPerson(f);
+  await service.managePerson("edit", personId, { name: "", birthDate: "2000-01-02" });
+  assert.deepEqual(f.db.prepare("SELECT name, birth_date FROM people WHERE id = ?").get(personId), { name: null, birth_date: "2000-01-02" });
+  await service.managePerson("rename", personId, "Jamie");
+  assert.equal(f.db.prepare("SELECT birth_date FROM people WHERE id = ?").get(personId).birth_date, "2000-01-02");
+  await service.managePerson("edit", personId, { name: "Jamie", birthDate: null });
+  assert.equal(f.db.prepare("SELECT birth_date FROM people WHERE id = ?").get(personId).birth_date, null);
+  assert.equal(f.db.prepare("SELECT birth_date FROM manual_people").get().birth_date, null);
+});
+
+test("rejects invalid birthdates without changing the saved person", async (t) => {
+  const f = fixture(t);
+  await f.start();
+  const service = f.services[3];
+  const personId = addPerson(f);
+  await service.managePerson("edit", personId, { name: "Alex", birthDate: "1992-02-29" });
+  for (const birthDate of ["2023-02-29", "2000-02-30", "1990-13-01", "not-a-date", "12/31/2000", "0000-01-01", "2020-2-2"]) {
+    await assert.rejects(service.managePerson("edit", personId, { name: "Wrong", birthDate }), /valid birthdate/);
+  }
+  await assert.rejects(service.managePerson("edit", personId, { name: "x".repeat(129), birthDate: null }), /128 characters/);
+  assert.deepEqual(f.db.prepare("SELECT name, birth_date FROM people WHERE id = ?").get(personId), { name: "Alex", birth_date: "1992-02-29" });
+  assert.deepEqual(f.db.prepare("SELECT name, birth_date FROM manual_people").get(), { name: "Alex", birth_date: "1992-02-29" });
+});
+
+for (const targetBirthDate of ["1990-04-15", null]) {
+  test(`merging preserves ${targetBirthDate ? "the destination's" : "the source's fallback"} birthdate`, async (t) => {
+    const f = fixture(t);
+    await f.start();
+    const service = f.services[3];
+    const sourceId = addPerson(f, { fileId: 1, axis: 0 });
+    const targetId = addPerson(f, { fileId: 2, axis: 1 });
+    await service.managePerson("edit", sourceId, { name: "Source", birthDate: "1991-05-16" });
+    await service.managePerson("edit", targetId, { name: "Destination", birthDate: targetBirthDate });
+    await service.decidePeopleBulk("merge", [sourceId], targetId);
+    const expectedBirthDate = targetBirthDate || "1991-05-16";
+    assert.equal(f.db.prepare("SELECT birth_date FROM people WHERE id = ?").get(targetId).birth_date, expectedBirthDate);
+    assert.equal(f.db.prepare("SELECT birth_date FROM manual_people").get().birth_date, expectedBirthDate);
+    await service.recluster();
+    assert.equal(f.db.prepare("SELECT birth_date FROM people").get().birth_date, expectedBirthDate);
+  });
+}
+
+test("People metadata uses the People view's minimum distinct-photo count", async (t) => {
+  const f = fixture(t);
+  f.db.exec("ALTER TABLE files ADD COLUMN width INTEGER; ALTER TABLE files ADD COLUMN height INTEGER;");
+  await f.start();
+  const service = f.services[3];
+  const atMinimum = addPerson(f);
+  const belowMinimum = addPerson(f);
+  await service.managePerson("edit", atMinimum, { name: "Alex", birthDate: "1990-01-02" });
+  await service.managePerson("edit", belowMinimum, { name: "Below", birthDate: null });
+  for (let fileId = 3; fileId <= 201; fileId++) {
+    f.db.prepare("INSERT INTO files (id, path, file_type) VALUES (?, ?, 'image')").run(fileId, `photo-${fileId}.jpg`);
+    addPerson(f, { fileId, personId: atMinimum });
+    if (fileId <= 200) addPerson(f, { fileId, personId: belowMinimum });
+  }
+  // Extra faces in one image must not make a person pass the photo threshold
+  // or make them appear more than once in the metadata list.
+  for (let i = 0; i < 3; i++) {
+    addPerson(f, { personId: atMinimum });
+    addPerson(f, { personId: belowMinimum });
+  }
+  const [metadata, peoplePage] = await Promise.all([
+    service.listFilePeople({ fileId: 1, minimumPhotos: 200 }),
+    service.listPeoplePage({ minimumPhotos: 200 }),
+  ]);
+  assert.deepEqual(metadata.data.map((person) => person.id), peoplePage.data.map((person) => person.id));
+  assert.equal(metadata.total, 1);
+  assert.equal(metadata.data[0].name, "Alex");
+  assert.equal(metadata.data[0].birthDate, "1990-01-02");
+  assert.equal(metadata.data[0].itemCount, 200);
+  assert.equal((await service.listFilePeople({ fileId: 1, minimumPhotos: 201 })).total, 0);
+  assert.deepEqual(f.errors, []);
+});
+
+test("People metadata includes manual media links and follows hidden-person settings", async (t) => {
+  const f = fixture(t);
+  await f.start();
+  const service = f.services[3];
+  const personId = addPerson(f, { fileId: 2 });
+  const saved = await service.managePerson("edit", personId, { name: "Alex", birthDate: "1990-01-02" });
+  await service.managePersonItems("add-without-faces", personId, [1]);
+  // A manual link and a detected face in the same file still count as one image.
+  f.db.prepare("INSERT INTO manual_person_items (manual_person_id, file_id) VALUES (?, ?)").run(saved.manualPersonId, 2);
+  const metadata = await service.listFilePeople({ fileId: 1, minimumPhotos: 2 });
+  assert.equal(metadata.total, 1);
+  assert.equal(metadata.data[0].id, personId);
+  assert.equal(metadata.data[0].itemCount, 2);
+  assert.equal((await service.listFilePeople({ fileId: 1, minimumPhotos: 3 })).total, 0);
+  await service.managePerson("hide", personId);
+  assert.equal((await service.listFilePeople({ fileId: 1 })).total, 0);
+  assert.equal((await service.listFilePeople({ fileId: 1, includeHidden: true })).total, 1);
+});
+
+test("People metadata returns every matching person for the full-list popup", async (t) => {
+  const f = fixture(t);
+  await f.start();
+  const service = f.services[3];
+  for (let index = 0; index < 12; index++) addPerson(f);
+  const metadata = await service.listFilePeople({ fileId: 1 });
+  assert.equal(metadata.total, 12);
+  assert.equal(new Set(metadata.data.map((person) => person.id)).size, 12);
+  for (const fileId of [0, -1, 999, "invalid"]) {
+    assert.equal((await service.listFilePeople({ fileId })).total, 0);
+  }
 });

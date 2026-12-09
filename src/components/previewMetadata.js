@@ -26,16 +26,17 @@ export const PREVIEW_METADATA_FIELDS = [
   { id: "path", label: "Path" },
   { id: "similarity", label: "Similarity" },
   { id: "id", label: "ID" },
+  { id: "people", label: "People", defaultVisible: false },
   { id: "tags", label: "Tags" },
 ];
 
-export const DEFAULT_PREVIEW_METADATA_FIELDS = PREVIEW_METADATA_FIELDS.map(
-  ({ id }) => id,
-);
+export const DEFAULT_PREVIEW_METADATA_FIELDS = PREVIEW_METADATA_FIELDS
+  .filter(({ defaultVisible = true }) => defaultVisible)
+  .map(({ id }) => id);
 
 export function isPreviewMetadataFieldVisible(settings, field) {
-  return (
-    !Array.isArray(settings?.previewMetadataFields) ||
-    settings.previewMetadataFields.includes(field)
-  );
+  const fields = Array.isArray(settings?.previewMetadataFields)
+    ? settings.previewMetadataFields
+    : DEFAULT_PREVIEW_METADATA_FIELDS;
+  return fields.includes(field);
 }

@@ -100,6 +100,7 @@ function ensureSchema() {
     CREATE TABLE IF NOT EXISTS ${PEOPLE_TABLE} (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
       name TEXT,
+      birth_date TEXT,
       cover_face_id INTEGER,
       created_at INTEGER NOT NULL DEFAULT (strftime('%s', 'now')),
       updated_at INTEGER NOT NULL DEFAULT (strftime('%s', 'now')),
@@ -122,6 +123,7 @@ function ensureSchema() {
     CREATE TABLE IF NOT EXISTS ${MANUAL_PERSON_TABLE} (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
       name TEXT,
+      birth_date TEXT,
       avatar_face_id INTEGER,
       created_at INTEGER NOT NULL DEFAULT (strftime('%s', 'now'))
     );
@@ -175,6 +177,13 @@ function ensureSchema() {
   }
   if (!manualPersonColumns.some((column) => column.name === "avatar_face_id")) {
     db.exec(`ALTER TABLE ${MANUAL_PERSON_TABLE} ADD COLUMN avatar_face_id INTEGER`);
+  }
+  if (!manualPersonColumns.some((column) => column.name === "birth_date")) {
+    db.exec(`ALTER TABLE ${MANUAL_PERSON_TABLE} ADD COLUMN birth_date TEXT`);
+  }
+  const personColumns = db.prepare(`PRAGMA table_info(${PEOPLE_TABLE})`).all();
+  if (!personColumns.some((column) => column.name === "birth_date")) {
+    db.exec(`ALTER TABLE ${PEOPLE_TABLE} ADD COLUMN birth_date TEXT`);
   }
 
   const current = db.prepare(`SELECT value FROM ${FACE_METADATA_TABLE} WHERE key = 'pipeline_version'`).get()?.value;
@@ -405,10 +414,15 @@ function mergeManualPeople(leftId, rightId) {
   `).all(secondaryId, secondaryId);
   const primaryName = db.prepare(`SELECT name FROM ${MANUAL_PERSON_TABLE} WHERE id = ?`).get(primaryId)?.name;
   const secondaryName = db.prepare(`SELECT name FROM ${MANUAL_PERSON_TABLE} WHERE id = ?`).get(secondaryId)?.name;
+  const primaryBirthDate = db.prepare(`SELECT birth_date FROM ${MANUAL_PERSON_TABLE} WHERE id = ?`).get(primaryId)?.birth_date;
+  const secondaryBirthDate = db.prepare(`SELECT birth_date FROM ${MANUAL_PERSON_TABLE} WHERE id = ?`).get(secondaryId)?.birth_date;
   const primaryAvatarFaceId = db.prepare(`SELECT avatar_face_id FROM ${MANUAL_PERSON_TABLE} WHERE id = ?`).get(primaryId)?.avatar_face_id;
   const secondaryAvatarFaceId = db.prepare(`SELECT avatar_face_id FROM ${MANUAL_PERSON_TABLE} WHERE id = ?`).get(secondaryId)?.avatar_face_id;
   if (!primaryName && secondaryName) {
     db.prepare(`UPDATE ${MANUAL_PERSON_TABLE} SET name = ? WHERE id = ?`).run(secondaryName, primaryId);
+  }
+  if (!primaryBirthDate && secondaryBirthDate) {
+    db.prepare(`UPDATE ${MANUAL_PERSON_TABLE} SET birth_date = ? WHERE id = ?`).run(secondaryBirthDate, primaryId);
   }
   if (!primaryAvatarFaceId && secondaryAvatarFaceId) {
     db.prepare(`UPDATE ${MANUAL_PERSON_TABLE} SET avatar_face_id = ? WHERE id = ?`).run(secondaryAvatarFaceId, primaryId);
@@ -540,6 +554,27 @@ function renamePerson(personId, name) {
   return { name: trimmedName, manualPersonId };
 }
 
+function editPerson(personId, details) {
+  if (!details || typeof details !== "object" || Array.isArray(details)) {
+    throw new Error("Enter this person's details.");
+  }
+  const name = String(details.name ?? "").trim() || null;
+  if (name && name.length > 128) throw new Error("Person names can be at most 128 characters.");
+  // Keep a calendar date, without a timezone conversion, for future age calculations.
+  const birthDate = details.birthDate == null || details.birthDate === "" ? null : String(details.birthDate);
+  if (birthDate !== null) {
+    const parsedDate = new Date(`${birthDate}T00:00:00Z`);
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(birthDate) || birthDate.startsWith("0000") ||
+        !Number.isFinite(parsedDate.getTime()) || parsedDate.toISOString().slice(0, 10) !== birthDate) {
+      throw new Error("Enter a valid birthdate.");
+    }
+  }
+  const manualPersonId = ensureManualPerson(personId);
+  db.prepare(`UPDATE ${MANUAL_PERSON_TABLE} SET name = ?, birth_date = ? WHERE id = ?`).run(name, birthDate, manualPersonId);
+  db.prepare(`UPDATE ${PEOPLE_TABLE} SET name = ?, birth_date = ?, updated_at = strftime('%s', 'now') WHERE id = ?`).run(name, birthDate, personId);
+  return { name, birthDate, manualPersonId };
+}
+
 function splitPerson(personId) {
   const person = db.prepare(`SELECT hidden FROM ${PEOPLE_TABLE} WHERE id = ?`).get(personId);
   const faces = db.prepare(`
@@ -573,6 +608,7 @@ function applyPeopleAction(action, personId, value = null) {
 
   const result = db.transaction(() => {
     if (action === "rename") return renamePerson(personId, value);
+    if (action === "edit") return editPerson(personId, value);
     if (action === "hide") return hidePeople([personId]);
     if (action === "unhide") return unhidePerson(personId);
     if (action === "split") return splitPerson(personId);
@@ -862,10 +898,14 @@ function mergePeopleIntoTarget(targetPersonId, sourcePersonIds) {
   if (!sourceIds.length) throw new Error("Choose at least one person to merge.");
 
   let targetManualId = ensureManualPerson(targetPersonId);
+  const targetBirthDate = db.prepare(`SELECT birth_date FROM ${PEOPLE_TABLE} WHERE id = ?`).get(targetPersonId)?.birth_date;
   const targetCustomAvatarFaceId = getCustomAvatarFaceId(targetPersonId);
   for (const sourcePersonId of sourceIds) {
     targetManualId = mergeManualPeople(targetManualId, ensureManualPerson(sourcePersonId));
   }
+  const birthDate = targetBirthDate ?? db.prepare(`SELECT birth_date FROM ${MANUAL_PERSON_TABLE} WHERE id = ?`).get(targetManualId)?.birth_date ?? null;
+  db.prepare(`UPDATE ${MANUAL_PERSON_TABLE} SET birth_date = ? WHERE id = ?`).run(birthDate, targetManualId);
+  db.prepare(`UPDATE ${PEOPLE_TABLE} SET birth_date = ?, updated_at = strftime('%s', 'now') WHERE id = ?`).run(birthDate, targetPersonId);
   if (targetCustomAvatarFaceId) {
     db.prepare(`UPDATE ${MANUAL_PERSON_TABLE} SET avatar_face_id = ? WHERE id = ?`).run(targetCustomAvatarFaceId, targetManualId);
   }
@@ -1104,10 +1144,10 @@ function reclusterPeople() {
     ORDER BY face.recognition_quality DESC, face.id ASC
   `).all(FACE_EMBEDDING_VERSION);
   const manualFaces = new Map(db.prepare(`
-    SELECT manual.manual_person_id, manual.face_id, person.name, person.avatar_face_id AS avatarFaceId
+    SELECT manual.manual_person_id, manual.face_id, person.name, person.birth_date AS birthDate, person.avatar_face_id AS avatarFaceId
     FROM ${MANUAL_PERSON_FACE_TABLE} manual
     JOIN ${MANUAL_PERSON_TABLE} person ON person.id = manual.manual_person_id
-  `).all().map((row) => [row.face_id, { id: row.manual_person_id, name: row.name, avatarFaceId: row.avatarFaceId }]));
+  `).all().map((row) => [row.face_id, { id: row.manual_person_id, name: row.name, birthDate: row.birthDate, avatarFaceId: row.avatarFaceId }]));
   const manualPeople = new Map();
   const hiddenManualPeople = new Set(db.prepare(`SELECT manual_person_id FROM ${HIDDEN_MANUAL_PERSON_TABLE}`).all().map((row) => row.manual_person_id));
 
@@ -1123,7 +1163,7 @@ function reclusterPeople() {
       if (embedding.length !== 512) continue;
       let personId = manualPeople.get(manualPersonId);
       if (!personId) {
-        personId = Number(db.prepare(`INSERT INTO ${PEOPLE_TABLE}(name, cover_face_id, hidden) VALUES (?, ?, ?)`).run(manualPerson.name, manualPerson.avatarFaceId ?? face.id, hiddenManualPeople.has(manualPersonId) ? 1 : 0).lastInsertRowid);
+        personId = Number(db.prepare(`INSERT INTO ${PEOPLE_TABLE}(name, birth_date, cover_face_id, hidden) VALUES (?, ?, ?, ?)`).run(manualPerson.name, manualPerson.birthDate, manualPerson.avatarFaceId ?? face.id, hiddenManualPeople.has(manualPersonId) ? 1 : 0).lastInsertRowid);
         manualPeople.set(manualPersonId, personId);
         if (hiddenManualPeople.has(manualPersonId)) hiddenPersonIds.add(personId);
       }
@@ -1141,6 +1181,50 @@ function reclusterPeople() {
   emitProgress();
   if (!paused && modelReady && !pending) schedule(100);
   return { faces: faces.length, people: peopleCount };
+}
+
+function listFilePeople(options = {}) {
+  const fileId = Number(options.fileId);
+  if (!Number.isInteger(fileId) || fileId < 1) return { data: [], total: 0 };
+  const minimumPhotos = Number(options.minimumPhotos);
+  const minPhotos = Number.isFinite(minimumPhotos) ? Math.min(1000, Math.max(1, Math.floor(minimumPhotos))) : 1;
+  // Count distinct media only for people associated with this file. Include
+  // manual media links, using the same membership rules as the People view.
+  const data = db.prepare(`
+    WITH file_people AS (
+      SELECT assignment.person_id AS personId
+      FROM ${FACE_TABLE} face
+      JOIN ${FACE_ASSIGNMENT_TABLE} assignment ON assignment.face_id = face.id
+      WHERE face.file_id = ?
+      UNION
+      SELECT assignment.person_id AS personId
+      FROM ${MANUAL_PERSON_ITEM_TABLE} item
+      JOIN ${MANUAL_PERSON_FACE_TABLE} manualFace ON manualFace.manual_person_id = item.manual_person_id
+      JOIN ${FACE_ASSIGNMENT_TABLE} assignment ON assignment.face_id = manualFace.face_id
+      WHERE item.file_id = ?
+    ),
+    person_items AS (
+      SELECT assignment.person_id AS personId, face.file_id AS fileId
+      FROM file_people person
+      JOIN ${FACE_ASSIGNMENT_TABLE} assignment ON assignment.person_id = person.personId
+      JOIN ${FACE_TABLE} face ON face.id = assignment.face_id
+      UNION
+      SELECT assignment.person_id AS personId, item.file_id AS fileId
+      FROM file_people person
+      JOIN ${FACE_ASSIGNMENT_TABLE} assignment ON assignment.person_id = person.personId
+      JOIN ${MANUAL_PERSON_FACE_TABLE} manualFace ON manualFace.face_id = assignment.face_id
+      JOIN ${MANUAL_PERSON_ITEM_TABLE} item ON item.manual_person_id = manualFace.manual_person_id
+    )
+    SELECT person.id, person.name, person.birth_date AS birthDate, COUNT(DISTINCT item.fileId) AS itemCount
+    FROM file_people current
+    JOIN ${PEOPLE_TABLE} person ON person.id = current.personId
+    JOIN person_items item ON item.personId = person.id
+    WHERE (? = 1 OR person.hidden = 0)
+    GROUP BY person.id
+    HAVING COUNT(DISTINCT item.fileId) >= ?
+    ORDER BY person.name COLLATE NOCASE ASC, person.id ASC
+  `).all(fileId, fileId, options.includeHidden ? 1 : 0, minPhotos);
+  return { data, total: data.length };
 }
 
 function listPeoplePage(options = {}) {
@@ -1168,7 +1252,7 @@ function listPeoplePage(options = {}) {
       GROUP BY personId
     ),
     eligible_people AS (
-      SELECT p.id, p.name, p.hidden AS hidden, p.cover_face_id AS coverFaceId, counts.itemCount
+      SELECT p.id, p.name, p.birth_date AS birthDate, p.hidden AS hidden, p.cover_face_id AS coverFaceId, counts.itemCount
       FROM person_counts counts
       JOIN ${PEOPLE_TABLE} p ON p.id = counts.personId
       WHERE counts.itemCount >= ?
@@ -1185,6 +1269,7 @@ function listPeoplePage(options = {}) {
       SELECT
         person.id,
         person.name,
+        person.birthDate,
         person.hidden,
         person.coverFaceId,
         cover.file_id AS coverFileId,
@@ -1282,9 +1367,10 @@ parentPort.on("message", (message) => {
     } catch (error) {
       parentPort.postMessage({ type: "people-item-action-error", requestId: message.requestId, error: error.message });
     }
-  } else if (message.type === "people-list-page") {
+  } else if (message.type === "people-list-page" || message.type === "people-file-metadata") {
     try {
-      parentPort.postMessage({ type: "people-list-page-complete", requestId: message.requestId, result: listPeoplePage(message.options) });
+      const result = message.type === "people-file-metadata" ? listFilePeople(message.options) : listPeoplePage(message.options);
+      parentPort.postMessage({ type: "people-list-page-complete", requestId: message.requestId, result });
     } catch (error) {
       parentPort.postMessage({ type: "people-list-page-error", requestId: message.requestId, error: error.message });
     }
