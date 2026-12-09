@@ -7,6 +7,7 @@ const { fork } = require("child_process");
 const path = require("path");
 const fs = require("fs");
 const Database = require("better-sqlite3");
+const { createWorkerIndexingControl } = require("./worker-indexing-control");
 const {
   OCR_PIPELINE_VERSION,
   OCR_METADATA_TABLE,
@@ -32,6 +33,11 @@ let loopTimer = null;
 let pending = null;
 let modelDirectory = null;
 const unavailableRoots = new Set();
+const indexingControl = createWorkerIndexingControl(parentPort, {
+  isBusy: () => pending !== null,
+  onChange: emitProgress,
+  onResume: () => schedule(50),
+});
 
 function log(level, message) {
   parentPort.postMessage({ type: "log", level, message });
@@ -170,7 +176,7 @@ function schedule(delay = INTER_FILE_DELAY_MS) {
 }
 
 function processNext() {
-  if (stopped || paused || !modelReady || pending) return;
+  if (stopped || paused || indexingControl.suspended || !modelReady || pending) return;
   const file = nextFile();
   if (!file) {
     emitProgress();
@@ -226,6 +232,7 @@ function startChild(modelDirectory) {
       emitProgress();
       schedule(file && isSourceDriveUnavailable(file.path) ? SOURCE_RETRY_DELAY_MS : INTER_FILE_DELAY_MS);
     }
+    indexingControl.notifyIdle();
   });
   child.on("exit", (code) => {
     child = null;
@@ -236,6 +243,7 @@ function startChild(modelDirectory) {
       emitProgress();
       setTimeout(() => !stopped && startChild(modelDirectory), 5_000);
     }
+    indexingControl.notifyIdle();
   });
   child.send({ type: "init", modelDirectory });
 }

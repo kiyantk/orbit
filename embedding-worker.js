@@ -25,6 +25,7 @@ const { parentPort, workerData } = require("worker_threads");
 const path     = require("path");
 const fs       = require("fs");
 const { fork } = require("child_process");
+const { createWorkerIndexingControl } = require("./worker-indexing-control");
 
 // ── Lazy-loaded image libs (only loaded when actually needed) ─────────────────
 let sharp      = null;
@@ -71,6 +72,12 @@ let textPending  = null;   // { resolve, reject, requestId }
 let total = 0;
 let done  = 0;
 let deferredLoopDelayMs = null;
+let processing = false;
+const indexingControl = createWorkerIndexingControl(parentPort, {
+  isBusy: () => processing,
+  onChange: emitProgress,
+  onResume: () => scheduleLoop(100),
+});
 
 function isSourceDriveUnavailable(filePath) {
   const root = path.parse(filePath).root;
@@ -297,9 +304,20 @@ function scheduleLoop(delayMs = INTER_FILE_DELAY_MS) {
 }
 
 async function loop() {
-  if (stopped || paused) { running = false; return; }
+  if (processing) return;
+  if (stopped || paused || indexingControl.suspended) { running = false; return; }
   if (!pipelineReady)    { running = false; return; }
 
+  processing = true;
+  try {
+    await processFile();
+  } finally {
+    processing = false;
+    indexingControl.notifyIdle();
+  }
+}
+
+async function processFile() {
   if (consecutiveErrors >= ERROR_BACKOFF_THRESHOLD) {
     log("warn", `${consecutiveErrors} consecutive conversion errors, backing off ${ERROR_BACKOFF_MS}ms`);
     consecutiveErrors = 0;
@@ -342,6 +360,7 @@ async function loop() {
       return;
     }
     consecutiveErrors = 0;
+    if (stopped || paused || indexingControl.suspended) return;
     await new Promise((resolve) => {
       imagePending = { resolve, reject: resolve };
       child.send({

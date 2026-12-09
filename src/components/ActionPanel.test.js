@@ -103,6 +103,80 @@ async function selectValues(label, values) {
   });
 }
 
+async function selectSearchMode(mode) {
+  await act(async () => {
+    const control = container.querySelector(".search-panel-type-select");
+    control.value = mode;
+    control.dispatchEvent(new Event("change", { bubbles: true }));
+  });
+}
+
+test("keeps models unloaded until a search mode needs them", async () => {
+  await renderPanel();
+  expect(window.electron.ipcRenderer.invoke).not.toHaveBeenCalled();
+
+  await renderPanel({ type: "search" });
+  await selectSearchMode("media_id");
+  await selectSearchMode("location");
+
+  const statusCalls = window.electron.ipcRenderer.invoke.mock.calls;
+  expect(statusCalls).toHaveLength(6);
+  expect(statusCalls.every(([, options]) => options.loadModel === false)).toBe(true);
+});
+
+test.each([
+  ["smart", "embedding", "CLIP", "smartIds"],
+  ["text", "ocr", "OCR", "textIds"],
+])("loads the %s model on selection and searches existing data while indexing is paused", async (
+  mode, service, model, resultKey,
+) => {
+  const pausedStatus = {
+    modelReady: false,
+    initError: null,
+    total: 20,
+    done: 7,
+    paused: true,
+    resource: { state: "ready" },
+  };
+  const invoke = window.electron.ipcRenderer.invoke;
+  invoke.mockImplementation(async (channel) => {
+    if (channel.endsWith(":get-status")) return pausedStatus;
+    if (channel.endsWith(":search")) return { success: true, results: [42] };
+    throw new Error(`Unexpected IPC channel: ${channel}`);
+  });
+  await renderPanel({ type: "search" });
+  invoke.mockClear();
+  await selectSearchMode(mode);
+
+  expect(invoke).toHaveBeenCalledWith(`${service}:get-status`, { loadModel: true });
+  const otherService = service === "embedding" ? "ocr" : "embedding";
+  expect(invoke).toHaveBeenCalledWith(`${otherService}:get-status`, { loadModel: false });
+  const input = container.querySelector(".smart-search-input");
+  expect(input.placeholder).toBe(`Loading ${model} model…`);
+
+  const onProgress = window.electron.ipcRenderer.on.mock.calls
+    .find(([channel]) => channel === `${service}-progress`)[1];
+  await act(async () => onProgress({ ...pausedStatus, modelReady: true }));
+  expect(input.disabled).toBe(false);
+  expect(input.placeholder).toBe("Search available (7 / 20 indexed)");
+
+  await act(async () => {
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value").set.call(input, "summer");
+    input.dispatchEvent(new Event("input", { bubbles: true }));
+  });
+  await act(async () => {
+    input.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
+  });
+  expect(invoke).toHaveBeenCalledWith(`${service}:search`, expect.objectContaining({ query: "summer" }));
+  expect(props.onApply).toHaveBeenLastCalledWith(expect.objectContaining({ [resultKey]: [42] }));
+  expect(invoke.mock.calls.some(([channel]) => channel.endsWith(":resume"))).toBe(false);
+
+  await renderPanel({ type: null });
+  invoke.mockClear();
+  await renderPanel({ type: "search" });
+  expect(invoke).toHaveBeenCalledWith(`${service}:get-status`, { loadModel: true });
+});
+
 test("shows a preview tag applied while the filter panel was closed", async () => {
   await renderPanel();
   await renderPanel({ activeFilters: { tagId: "7" } });

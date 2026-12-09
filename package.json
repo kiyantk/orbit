@@ -53,6 +53,7 @@
     "start": "react-scripts start",
     "build": "react-scripts build",
     "test": "react-scripts test",
+    "test:indexing": "node scripts/background-indexing.test.cjs",
     "eject": "react-scripts eject",
     "electron": "electron .",
     "postinstall": "electron-rebuild && npx electron-rebuild -f -w better-sqlite3",

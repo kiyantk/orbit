@@ -1,11 +1,13 @@
 /** Main-process bridge for the background PaddleOCR indexer. */
 const path = require("path");
 const { Worker } = require("worker_threads");
+const { BackgroundIndexer } = require("./background-indexing");
 
 const WORKER_RESTART_DELAY = 5_000;
 
-class OcrService {
+class OcrService extends BackgroundIndexer {
   constructor(db, getMainWindow, modelDirectory) {
+    super();
     this._dbPath = db.name;
     this._getMainWindow = getMainWindow;
     this._modelDirectory = modelDirectory;
@@ -17,10 +19,6 @@ class OcrService {
     this._done = 0;
     this._paused = false;
     this._pausePending = false;
-  }
-
-  start() {
-    if (!this._worker && !this._stopped) this._spawnWorker();
   }
 
   setInitialPaused(paused) {
@@ -54,6 +52,7 @@ class OcrService {
       total: this._total,
       done: this._done,
       paused: this._paused,
+      suspended: this._suspended,
       pausePending: this._pausePending,
       stopped: this._stopped,
       percentage: this._total > 0 ? Math.round((this._done / this._total) * 100) : 0,
@@ -69,7 +68,7 @@ class OcrService {
       console.warn(`[OcrService] worker exited (code=${code}), restarting…`);
       this._worker = null;
       this._modelReady = false;
-      setTimeout(() => !this._stopped && this._spawnWorker(), WORKER_RESTART_DELAY);
+      setTimeout(() => !this._stopped && this.start(), WORKER_RESTART_DELAY);
     });
     this._worker.postMessage({ type: "start", dbPath: this._dbPath, modelDirectory: this._modelDirectory });
     if (this._paused) this._worker.postMessage({ type: "pause" });

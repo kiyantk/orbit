@@ -15,14 +15,16 @@
 
 const path             = require("path");
 const { Worker }       = require("worker_threads");
+const { BackgroundIndexer } = require("./background-indexing");
 
 // Timeout for embedText requests (ms). If the worker doesn't reply within
 // this window the promise rejects — prevents the search handler from hanging.
 const TEXT_EMBED_TIMEOUT_MS  = 15_000;
 const WORKER_RESTART_DELAY   = 5_000;
 
-class EmbeddingService {
+class EmbeddingService extends BackgroundIndexer {
   constructor(db, dataDir, getMainWindow, modelCacheDir) {
+    super();
     // We keep references so we can (re)start the worker if it ever crashes.
     this._dbPath        = db.name;          // better-sqlite3 exposes .name = file path
     this._dataDir       = dataDir;
@@ -46,11 +48,6 @@ class EmbeddingService {
   }
 
   // ── Lifecycle ───────────────────────────────────────────────────────────────
-
-  start() {
-    if (this._worker || this._stopped) return;
-    this._spawnWorker();
-  }
 
   setInitialPaused(paused) {
     this._paused = paused;
@@ -98,6 +95,7 @@ class EmbeddingService {
       total:      this._total,
       done:       this._done,
       paused:     this._paused,
+      suspended:  this._suspended,
       pausePending: this._pausePending,
       stopped:    this._stopped,
       percentage: this._total > 0
@@ -152,7 +150,7 @@ class EmbeddingService {
       this._textCallbacks.clear();
 
       setTimeout(() => {
-        if (!this._stopped) this._spawnWorker();
+        if (!this._stopped) this.start();
       }, WORKER_RESTART_DELAY);
     });
 
@@ -191,6 +189,7 @@ class EmbeddingService {
             total:      msg.total,
             done:       msg.done,
             paused:     this._paused,
+            suspended:  this._suspended,
             pausePending: this._pausePending,
             percentage: msg.percentage,
           });

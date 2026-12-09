@@ -303,6 +303,9 @@ const SmartSearchStatus = () => {
   } else if (status.initError) {
     statusLabel = "Error loading model";
     statusColor = THEME_COLORS.danger;
+  } else if (status.suspended) {
+    statusLabel = "Paused while indexing files";
+    statusColor = THEME_COLORS.muted;
   } else if (status.paused) {
     statusLabel = "Paused";
     statusColor = THEME_COLORS.muted;
@@ -442,6 +445,7 @@ const OcrStatus = () => {
   else if (resourceState === "extracting") { label = "Extracting/installing..."; color = THEME_COLORS.info; }
   else if (resourceState === "download-failed") { label = "Download failed"; color = THEME_COLORS.danger; }
   else if (status.initError) { label = "Error loading OCR model"; color = THEME_COLORS.danger; }
+  else if (status.suspended) { label = "Paused while indexing files"; color = THEME_COLORS.muted; }
   else if (status.paused) { label = "Paused"; color = THEME_COLORS.muted; }
   else if (!status.modelReady) { label = "Loading OCR model…"; color = THEME_COLORS.warning; }
   else if (complete) { label = "Ready"; color = THEME_COLORS.secondary; }
@@ -531,6 +535,7 @@ const FacialRecognitionStatus = () => {
   else if (resourceState === "extracting") { label = "Extracting/installing..."; color = THEME_COLORS.info; }
   else if (resourceState === "download-failed") { label = "Download failed"; color = THEME_COLORS.danger; }
   else if (status.initError) { label = "Error loading face models"; color = THEME_COLORS.danger; }
+  else if (status.suspended) { label = "Paused while indexing files"; color = THEME_COLORS.muted; }
   else if (status.paused) { label = "Paused"; color = THEME_COLORS.muted; }
   else if (!status.modelReady) { label = "Loading face models…"; color = THEME_COLORS.warning; }
   else if (complete) { label = "Ready"; color = THEME_COLORS.secondary; }
@@ -698,6 +703,8 @@ const SettingsView = ({
   } else if (locationResourceState === "download-failed") {
     locationStatusLabel = "Download failed";
     locationStatusColor = THEME_COLORS.danger;
+  } else if (locationStatus.suspended) {
+    locationStatusLabel = "Paused while indexing files";
   } else if (locationStatus.paused) {
     locationStatusLabel = "Paused";
   } else if (locationStatus.total > 0) {

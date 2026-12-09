@@ -30,6 +30,8 @@ const LocationService  = requireAppModule("location-service");
 const OcrService = requireAppModule("ocr-service");
 const FacialRecognitionService = requireAppModule("facial-recognition-service");
 const { ResourceManager } = requireAppModule("resource-manager");
+const { BackgroundIndexingCoordinator } = requireAppModule("background-indexing");
+const backgroundIndexing = new BackgroundIndexingCoordinator();
 const {
   LOCATION_METADATA_TABLE,
   getLocationGeocoderVersion,
@@ -847,6 +849,7 @@ function startEmbeddingService() {
     () => mainWindow,
     resourceManager.getInstallDirectory("smart-search"),
   );
+  backgroundIndexing.register(embeddingService);
   if (readConfig().smartSearchPaused) {
     embeddingService.setInitialPaused(true);
     return;
@@ -867,6 +870,7 @@ function startLocationService() {
     () => mainWindow,
     normalizeLocationSelectionMode(config.placesSelectionMode),
   );
+  backgroundIndexing.register(locationService);
   if (config.locationIndexingPaused) {
     locationService.setInitialPaused(true);
     return;
@@ -883,6 +887,7 @@ function startOcrService() {
     () => mainWindow,
     resourceManager.getInstallDirectory("ocr"),
   );
+  backgroundIndexing.register(ocrService);
   if (readConfig().ocrIndexingPaused) {
     ocrService.setInitialPaused(true);
     return;
@@ -899,6 +904,7 @@ function startFacialRecognitionService() {
     () => mainWindow,
     resourceManager.getInstallDirectory("facial-recognition"),
   );
+  backgroundIndexing.register(facialRecognitionService);
   if (readConfig().facialRecognitionPaused) {
     facialRecognitionService.setInitialPaused(true);
     return;
@@ -1718,47 +1724,48 @@ ipcMain.handle("tag:remove-item", async (event, { tagId, mediaId }) => {
 
 ipcMain.handle("index-files", async (event, folders) => {
   try {
-    initDatabase();
+    return await backgroundIndexing.run(async () => {
+      initDatabase();
 
-    for (const folder of folders) {
-      // Load existing files for this folder
-      const existingPaths = loadIndexedPaths();
+      for (const folder of folders) {
+        // Load existing files for this folder
+        const existingPaths = loadIndexedPaths();
 
-      db.prepare("INSERT OR IGNORE INTO folders (path) VALUES (?)").run(folder);
+        db.prepare("INSERT OR IGNORE INTO folders (path) VALUES (?)").run(folder);
 
-      // Count total files once for progress tracking
-      const totalFiles = countTotalFiles(folder, existingPaths);
-      let processedFiles = 0;
+        // Count total files once for progress tracking
+        const totalFiles = countTotalFiles(folder, existingPaths);
+        let processedFiles = 0;
 
-      // Send initial progress
-      if (mainWindow) {
-        mainWindow.webContents.send("indexing-progress", {
-          filename: "",
-          processed: 0,
-          total: totalFiles,
-          percentage: 0,
-        });
-      }
-
-      // New async call style
-      await indexFilesRecursively(folder, existingPaths, (processed) => {
-        processedFiles = processed;
-        const percentage =
-          totalFiles > 0 ? Math.round((processedFiles / totalFiles) * 100) : 0;
-
+        // Send initial progress
         if (mainWindow) {
           mainWindow.webContents.send("indexing-progress", {
             filename: "",
-            processed: processedFiles,
+            processed: 0,
             total: totalFiles,
-            percentage,
+            percentage: 0,
           });
         }
-      });
-    }
 
-    invalidateProgressSnapshots();
-    return { success: true, message: "Files indexed successfully" };
+        await indexFilesRecursively(folder, existingPaths, (processed) => {
+          processedFiles = processed;
+          const percentage =
+            totalFiles > 0 ? Math.round((processedFiles / totalFiles) * 100) : 0;
+
+          if (mainWindow) {
+            mainWindow.webContents.send("indexing-progress", {
+              filename: "",
+              processed: processedFiles,
+              total: totalFiles,
+              percentage,
+            });
+          }
+        });
+      }
+
+      invalidateProgressSnapshots();
+      return { success: true, message: "Files indexed successfully" };
+    });
   } catch (err) {
     console.error(err);
     return { success: false, error: err.message };
@@ -4828,7 +4835,11 @@ ipcMain.handle("save-drive-letter-map", (event, map) => {
 });
 
 /** Return current embedding progress */
-ipcMain.handle("embedding:get-status", async () => {
+ipcMain.handle("embedding:get-status", async (_event, { loadModel = false } = {}) => {
+  if (loadModel) {
+    startEmbeddingService();
+    embeddingService?.start();
+  }
   const resource = getResourceStatus("smart-search");
   if (!embeddingService || !embeddingService._worker) {
     const progress = await getProgressSnapshot("embedding");
@@ -4839,6 +4850,7 @@ ipcMain.handle("embedding:get-status", async () => {
       ...progress,
       resource,
       paused: serviceStatus?.paused ?? readConfig().smartSearchPaused,
+      suspended: serviceStatus?.suspended ?? backgroundIndexing.active,
       pausePending: serviceStatus?.pausePending ?? false,
       percentage:
         progress.total > 0 ? Math.round((progress.done / progress.total) * 100) : 0,
@@ -5137,6 +5149,7 @@ ipcMain.handle("location:get-status", async () => {
       ...progress,
       resource,
       paused: serviceStatus?.paused ?? readConfig().locationIndexingPaused,
+      suspended: serviceStatus?.suspended ?? backgroundIndexing.active,
       pausePending: serviceStatus?.pausePending ?? false,
       percentage:
         progress.total > 0 ? Math.round((progress.done / progress.total) * 100) : 0,
@@ -5145,7 +5158,11 @@ ipcMain.handle("location:get-status", async () => {
   return { ...locationService.getStatus(), resource };
 });
 
-ipcMain.handle("ocr:get-status", async () => {
+ipcMain.handle("ocr:get-status", async (_event, { loadModel = false } = {}) => {
+  if (loadModel) {
+    startOcrService();
+    ocrService?.start();
+  }
   const resource = getResourceStatus("ocr");
   if (!ocrService || !ocrService._worker) {
     const progress = await getProgressSnapshot("ocr");
@@ -5156,6 +5173,7 @@ ipcMain.handle("ocr:get-status", async () => {
       ...progress,
       resource,
       paused: serviceStatus?.paused ?? readConfig().ocrIndexingPaused,
+      suspended: serviceStatus?.suspended ?? backgroundIndexing.active,
       pausePending: serviceStatus?.pausePending ?? false,
       percentage: progress.total > 0 ? Math.round((progress.done / progress.total) * 100) : 0,
     };
@@ -5200,6 +5218,7 @@ ipcMain.handle("facial-recognition:get-status", async () => {
       ...progress,
       resource,
       paused: serviceStatus?.paused ?? readConfig().facialRecognitionPaused,
+      suspended: serviceStatus?.suspended ?? backgroundIndexing.active,
       pausePending: serviceStatus?.pausePending ?? false,
       percentage: progress.total > 0 ? Math.round((progress.done / progress.total) * 100) : 0,
     };

@@ -1,11 +1,13 @@
 /** Main-process bridge for the local InsightFace background indexer. */
 const path = require("path");
 const { Worker } = require("worker_threads");
+const { BackgroundIndexer } = require("./background-indexing");
 
 const WORKER_RESTART_DELAY = 5_000;
 
-class FacialRecognitionService {
+class FacialRecognitionService extends BackgroundIndexer {
   constructor(db, getMainWindow, modelDirectory) {
+    super();
     this._dbPath = db.name;
     this._getMainWindow = getMainWindow;
     this._modelDirectory = modelDirectory;
@@ -33,10 +35,6 @@ class FacialRecognitionService {
     this._pendingPeopleItemAction = null;
     this._peopleListPageRequestId = 0;
     this._pendingPeopleListPages = new Map();
-  }
-
-  start() {
-    if (!this._worker && !this._stopped) this._spawnWorker();
   }
 
   setInitialPaused(paused) {
@@ -213,6 +211,7 @@ class FacialRecognitionService {
       faces: this._faces,
       people: this._people,
       paused: this._paused,
+      suspended: this._suspended,
       pausePending: this._pausePending,
       stopped: this._stopped,
       percentage: this._total > 0 ? Math.round((this._done / this._total) * 100) : 0,
@@ -242,7 +241,7 @@ class FacialRecognitionService {
       console.warn(`[FacialRecognitionService] worker exited (code=${code}), restarting…`);
       this._worker = null;
       this._modelReady = false;
-      setTimeout(() => !this._stopped && this._spawnWorker(), WORKER_RESTART_DELAY);
+      setTimeout(() => !this._stopped && this.start(), WORKER_RESTART_DELAY);
     });
     this._worker.postMessage({ type: "start", dbPath: this._dbPath, modelDirectory: this._modelDirectory });
     if (this._paused) this._worker.postMessage({ type: "pause" });

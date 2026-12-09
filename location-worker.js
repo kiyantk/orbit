@@ -7,6 +7,7 @@
 const { parentPort } = require("worker_threads");
 const Database = require("better-sqlite3");
 const { OfflineGeocoder } = require("./geocoder");
+const { createWorkerIndexingControl } = require("./worker-indexing-control");
 const {
   LOCATION_METADATA_TABLE,
   getLocationGeocoderVersion,
@@ -34,6 +35,12 @@ let batchesSinceProgress = 0;
 let total = 0;
 let done = 0;
 let geocodingMode = "smart";
+const indexingControl = createWorkerIndexingControl(parentPort, {
+  // Batches are synchronous; a pause message is handled after its transaction.
+  isBusy: () => false,
+  onChange: emitProgress,
+  onResume: () => scheduleLoop(),
+});
 
 function log(level, message) {
   parentPort.postMessage({ type: "log", level, message });
@@ -241,7 +248,7 @@ function scheduleLoop(delayMs = 0) {
 }
 
 function processBatch() {
-  if (stopped || paused) {
+  if (stopped || paused || indexingControl.suspended) {
     running = false;
     return;
   }

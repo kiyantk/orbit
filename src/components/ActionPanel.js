@@ -711,26 +711,35 @@ const ActionPanel = ({
     setExploreFilters(nextFilters);
   }, [activeFilters, activeView, setExploreFilters]);
 
-  // ── Poll embedding status when search panel is open ───────────────────────
+  // ── Poll search status and load the selected model, even if indexing is paused ──
 
   useEffect(() => {
     if (type !== "search") return;
+    let cancelled = false;
 
     const fetchStatus = async () => {
       try {
-        const status = await window.electron.ipcRenderer.invoke(
-          "embedding:get-status",
-        );
+        const [status, ocrStatus] = await Promise.all([
+          window.electron.ipcRenderer.invoke("embedding:get-status", {
+            loadModel: searchBy === "smart",
+          }),
+          window.electron.ipcRenderer.invoke("ocr:get-status", {
+            loadModel: searchBy === "text",
+          }),
+        ]);
+        if (cancelled) return;
         if (status) setSmartSearchStatus(status);
-        const ocrStatus = await window.electron.ipcRenderer.invoke("ocr:get-status");
         if (ocrStatus) setTextSearchStatus(ocrStatus);
       } catch {}
     };
 
     fetchStatus();
     const interval = setInterval(fetchStatus, 5000);
-    return () => clearInterval(interval);
-  }, [type]);
+    return () => {
+      cancelled = true;
+      clearInterval(interval);
+    };
+  }, [type, searchBy]);
 
   // ── Also update status in real-time via IPC event ─────────────────────────
 

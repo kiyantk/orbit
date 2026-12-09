@@ -13,12 +13,14 @@
 
 const path   = require("path");
 const { Worker } = require("worker_threads");
+const { BackgroundIndexer } = require("./background-indexing");
 const { normalizeLocationSelectionMode } = require("./location-schema");
 
 const WORKER_RESTART_DELAY = 5_000;
 
-class LocationService {
+class LocationService extends BackgroundIndexer {
   constructor(db, dataDir, placesDbPath, getMainWindow, selectionMode = "smart") {
+    super();
     this._dbPath        = db.name;          // better-sqlite3 exposes .name = file path
     this._dataDir       = dataDir;
     this._placesDbPath  = placesDbPath;
@@ -37,11 +39,6 @@ class LocationService {
   }
 
   // ── Lifecycle ───────────────────────────────────────────────────────────────
-
-  start() {
-    if (this._worker || this._stopped) return;
-    this._spawnWorker();
-  }
 
   setInitialPaused(paused) {
     this._paused = paused;
@@ -98,6 +95,7 @@ class LocationService {
       total:      this._total,
       done:       this._done,
       paused:     this._paused,
+      suspended:  this._suspended,
       pausePending: this._pausePending,
       stopped:    this._stopped,
       selectionMode: this._selectionMode,
@@ -122,7 +120,7 @@ class LocationService {
       this._worker = null;
 
       setTimeout(() => {
-        if (!this._stopped) this._spawnWorker();
+        if (!this._stopped) this.start();
       }, WORKER_RESTART_DELAY);
     });
 
@@ -157,6 +155,7 @@ class LocationService {
             total:      msg.total,
             done:       msg.done,
             paused:     this._paused,
+            suspended:  this._suspended,
             pausePending: this._pausePending,
             percentage: msg.percentage,
           });

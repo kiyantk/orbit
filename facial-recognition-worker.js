@@ -4,6 +4,7 @@
  * process so native model failures cannot terminate Electron.
  */
 const { parentPort } = require("worker_threads");
+const { createWorkerIndexingControl } = require("./worker-indexing-control");
 const { fork } = require("child_process");
 const path = require("path");
 const fs = require("fs");
@@ -46,6 +47,11 @@ let stopped = false;
 let modelReady = false;
 let initError = null;
 let pending = null;
+const indexingControl = createWorkerIndexingControl(parentPort, {
+  isBusy: () => pending !== null,
+  onChange: emitProgress,
+  onResume: () => schedule(50),
+});
 let loopTimer = null;
 let total = 0;
 let done = 0;
@@ -996,7 +1002,7 @@ function schedule(delay = INTER_FILE_DELAY_MS) {
 }
 
 function processNext() {
-  if (stopped || paused || !modelReady || pending) return;
+  if (stopped || paused || indexingControl.suspended || !modelReady || pending) return;
   const file = nextFile();
   if (!file) {
     emitProgress();
@@ -1056,6 +1062,7 @@ function startChild() {
       emitProgress();
       schedule(active && isSourceDriveUnavailable(active.path) ? SOURCE_RETRY_DELAY_MS : INTER_FILE_DELAY_MS);
     }
+    indexingControl.notifyIdle();
   });
   child.on("exit", (code) => {
     child = null;
@@ -1066,6 +1073,7 @@ function startChild() {
       emitProgress();
       setTimeout(() => !stopped && startChild(), 5_000);
     }
+    indexingControl.notifyIdle();
   });
   child.send({ type: "init", modelDirectory });
 }
