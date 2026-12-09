@@ -2265,7 +2265,10 @@ const SettingsView = ({
       {showToolsPopup && (
         <Popup
           title="Tools"
-          contentWidth="90%"
+          width="min(760px, calc(100vw - 48px))"
+          maxHeight="calc(100vh - 48px)"
+          contentWidth="calc(100% - 40px)"
+          bodyStyle={{ maxHeight: "calc(100vh - 180px)", overflowY: "auto", paddingRight: 6 }}
           actions={[
             {
               label: "Close",
@@ -2274,11 +2277,11 @@ const SettingsView = ({
             },
           ]}
         >
-          <p style={{ marginBottom: 10 }}>Select which tool to run:</p>
           <div className="tools-popup-content">
             {[
               {
                 label: "Index New Files",
+                description: "Scan your indexed sources and add files that are not in your library yet.",
                 action: () => {
                   setShowToolsPopup(false);
                   startIndex(settings.indexedFolders);
@@ -2286,6 +2289,7 @@ const SettingsView = ({
               },
               {
                 label: "Check Status",
+                description: "Check which indexed sources are currently connected and available.",
                 action: () => {
                   setShowToolsPopup(false);
                   checkStatusses();
@@ -2293,6 +2297,7 @@ const SettingsView = ({
               },
               {
                 label: "Verify IDs",
+                description: "Rebuild media IDs in date order to restore chronological sorting in your library.",
                 action: () => {
                   setShowToolsPopup(false);
                   fixIDs();
@@ -2300,6 +2305,7 @@ const SettingsView = ({
               },
               {
                 label: "Verify Thumbnails",
+                description: "Generate missing thumbnails and create smaller previews for the Explorer overview.",
                 action: () => {
                   setShowToolsPopup(false);
                   fixThumbnails();
@@ -2307,6 +2313,7 @@ const SettingsView = ({
               },
               {
                 label: "Re-detect capture types",
+                description: "Classify images and videos again as camera media, screenshots, or screen recordings.",
                 action: () => {
                   setShowToolsPopup(false);
                   detectScreenshots();
@@ -2314,6 +2321,7 @@ const SettingsView = ({
               },
               {
                 label: "Cleanup Thumbnails",
+                description: "Remove thumbnail files that no longer belong to indexed media.",
                 action: () => {
                   setShowToolsPopup(false);
                   cleanupThumbnails();
@@ -2321,14 +2329,17 @@ const SettingsView = ({
               },
               {
                 label: "Clean Up Indexing Data",
+                description: "Remove leftover Smart Search, Places, and Text Recognition data for files no longer in your library.",
                 action: cleanupOrphanedIndexData,
               },
               {
                 label: "Rebuild Facial Recognition",
+                description: "Clear detected faces and People groups, then scan your library again.",
                 action: rebuildFacialRecognition,
               },
               {
                 label: "Generate HEIC Thumbnails",
+                description: "Open the guided steps to create and apply missing HEIC thumbnails.",
                 action: async () => {
                   setShowToolsPopup(false);
                   await refreshMissingHeicFiles();
@@ -2337,6 +2348,7 @@ const SettingsView = ({
               },
               {
                 label: "Refresh Metadata",
+                description: "Choose files in Explorer and select which metadata fields to refresh.",
                 action: () => {
                   setShowToolsPopup(false);
                   enterMetadataRefreshMode();
@@ -2344,19 +2356,26 @@ const SettingsView = ({
               },
               {
                 label: "Remove Mode",
+                description: "Choose files in Explorer to remove from the index. Original files stay on disk.",
                 action: () => {
                   setShowToolsPopup(false);
                   enterRemoveMode();
                 },
               },
-            ].map(({ label, action }) => (
-              <button
-                key={label}
-                className="welcome-popup-select-folders-btn"
-                onClick={action}
-              >
-                {label}
-              </button>
+            ].map(({ label, description, action }) => (
+              <div key={label} className="tools-popup-tool">
+                <div>
+                  <h3 className="tools-popup-tool-title">{label}</h3>
+                  <p className="tools-popup-tool-description">{description}</p>
+                </div>
+                <button
+                  className="welcome-popup-select-folders-btn tools-popup-run"
+                  aria-label={`Run ${label}`}
+                  onClick={action}
+                >
+                  Run
+                </button>
+              </div>
             ))}
           </div>
         </Popup>

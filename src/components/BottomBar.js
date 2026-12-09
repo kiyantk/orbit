@@ -20,30 +20,43 @@ const VIEW_ICONS = {
 };
 
 const BottomBar = ({ explorerScale, filteredCount, activeView, viewCount }) => {
-
   const [photoCount, setPhotoCount] = useState(0);
-  const fetchPhotoCount = async () => {
-    try {
-      if (window.electron.ipcRenderer) {
-        const count = await window.electron.ipcRenderer.invoke("get-indexed-files-count");
-        setPhotoCount(count);
+
+  useEffect(() => {
+    let cancelled = false;
+    let requestId = 0;
+    let refreshTimeout;
+
+    const fetchPhotoCount = async () => {
+      const currentRequestId = ++requestId;
+      try {
+        if (window.electron?.ipcRenderer) {
+          const count = await window.electron.ipcRenderer.invoke("get-indexed-files-count");
+          if (!cancelled && currentRequestId === requestId) setPhotoCount(count);
+        }
+      } catch (err) {
+        console.error("Failed to fetch photo count:", err);
       }
-    } catch (err) {
-      console.error("Failed to fetch photo count:", err);
-    }
-  };
-// Fetch photo count
-  useEffect(() => {
-    fetchPhotoCount();
+    };
 
-    // Optional: refresh count every 10s
+    // Coalesce progress events so indexing refreshes the total without a query
+    // for every file. The last event also refreshes it when indexing finishes.
+    const handleIndexingProgress = () => {
+      clearTimeout(refreshTimeout);
+      refreshTimeout = setTimeout(fetchPhotoCount, 250);
+    };
+
+    fetchPhotoCount();
     const interval = setInterval(fetchPhotoCount, 10000);
-    return () => clearInterval(interval);
-  }, []);
+    const unsubscribe = window.electron?.ipcRenderer?.on("indexing-progress", handleIndexingProgress);
 
-  useEffect(() => {
-    fetchPhotoCount();
-  }, [filteredCount]);
+    return () => {
+      cancelled = true;
+      clearInterval(interval);
+      clearTimeout(refreshTimeout);
+      unsubscribe?.();
+    };
+  }, [activeView, filteredCount]);
 
   const count = activeView === "explore"
     ? { total: photoCount, filtered: filteredCount }

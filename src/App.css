@@ -2648,10 +2648,44 @@ input[type="checkbox"] {
 
 .tools-popup-content {
   display: grid;
-  gap: 20px 25px;
-  grid-template-columns: 1fr 1fr;
-  margin-top: 15px;
-  padding: 0px 20px;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 12px;
+  padding-bottom: 4px;
+}
+
+.tools-popup-tool {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 24px;
+  padding: 18px 20px;
+  text-align: left;
+  background: var(--color-surface-raised);
+  border: 1px solid var(--color-border-subtle);
+  border-radius: 8px;
+}
+
+.tools-popup-tool-title {
+  margin: 0;
+  font-size: 15px;
+  font-weight: 600;
+  line-height: 1.4;
+}
+
+.tools-popup-tool-description {
+  margin: 6px 0 0;
+  color: var(--color-text-secondary);
+  font-size: 13px;
+  line-height: 1.5;
+}
+
+.tools-popup-run {
+  min-width: 72px;
+}
+
+.tools-popup-run:focus-visible {
+  outline: 2px solid var(--color-focus-ring);
+  outline-offset: 3px;
 }
 
 .metadata-row-Tags .metadata-value {

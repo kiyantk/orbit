@@ -1379,7 +1379,7 @@ const fetchTotalCount = useCallback(async (generation) => {
   );
 
   // ─── Drag-select mouse handlers ───────────────────────────────────────────
-  const getDragSelectionMode = useCallback(() => {
+  const getSelectionMode = useCallback(() => {
     if (!explorerMode?.enabled) return null;
     if (["tag", "memory", "metadata"].includes(explorerMode.type)) {
       return "add";
@@ -1390,7 +1390,7 @@ const fetchTotalCount = useCallback(async (generation) => {
 
   const handleGridMouseDown = useCallback(
     (e) => {
-      const selectionMode = getDragSelectionMode();
+      const selectionMode = getSelectionMode();
       if (!selectionMode) return;
       if (e.button !== 0) return;
 
@@ -1405,7 +1405,7 @@ const fetchTotalCount = useCallback(async (generation) => {
         selectionMode,
       };
     },
-    [getDragSelectionMode, addModeSelected, removeModeSelected],
+    [getSelectionMode, addModeSelected, removeModeSelected],
   );
 
   // Global mousemove / mouseup during drag (attached to window)
@@ -1816,19 +1816,34 @@ useEffect(() => {
 
   // Keyboard navigation
   useEffect(() => {
+    let cancelled = false;
     const handleKeyDown = async (e) => {
       if (actionPanelType && !((e.key === "a" || e.key === "A") && e.ctrlKey))
         return;
       const tag = document.activeElement?.tagName;
       if (tag === "INPUT" || tag === "TEXTAREA") return;
 
-      // Ctrl+A: select every item in the current Explorer result set.
-      // Explorer modes own their selection state, so leave their shortcuts alone.
+      // Ctrl+A selects all results, or toggles them in the active mode.
       if ((e.key === "a" || e.key === "A") && e.ctrlKey) {
-        if (explorerMode?.enabled) return;
+        const selectionMode = getSelectionMode();
+        if (explorerMode?.enabled && !selectionMode) return;
         e.preventDefault();
+        if (e.repeat) return;
         const ids = await fetchAllIds();
-        setSelectedItemIds(new Set(ids));
+        if (cancelled) return;
+        if (selectionMode) {
+          const setSelection = selectionMode === "remove"
+            ? setRemoveModeSelected
+            : setAddModeSelected;
+          setSelection((selected) => {
+            const next = new Set(selected);
+            const allSelected = ids.every((id) => selected.has(id));
+            ids.forEach((id) => allSelected ? next.delete(id) : next.add(id));
+            return next;
+          });
+        } else {
+          setSelectedItemIds(new Set(ids));
+        }
         return;
       }
 
@@ -1873,11 +1888,15 @@ useEffect(() => {
     };
 
     window.addEventListener("keydown", handleKeyDown);
-    return () => window.removeEventListener("keydown", handleKeyDown);
+    return () => {
+      cancelled = true;
+      window.removeEventListener("keydown", handleKeyDown);
+    };
   }, [
     selectedItem,
     totalCount,
     explorerMode,
+    getSelectionMode,
     fetchAllIds,
     onSelect,
     columnCount,
