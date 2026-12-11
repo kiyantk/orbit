@@ -5,6 +5,7 @@ import { faArrowsRotate, faEyeSlash, faMagnifyingGlass, faUsers } from "@fortawe
 import ConfirmPopup from "./ConfirmPopup";
 import PeopleContextMenu from "./PeopleContextMenu";
 import Popup from "./Popup";
+import { useThumbnailSource } from "../thumbnailUpdates";
 import "react-virtualized/styles.css";
 
 const CARD_MIN_WIDTH = 156;
@@ -21,6 +22,7 @@ function cellWidthFor(width, columns) {
 }
 
 function FaceAvatar({ person, label }) {
+  const thumbnailUrl = useThumbnailSource(person.coverFileId);
   const [faceAvatar, setFaceAvatar] = useState(null);
   const boxWidth = Math.max(0.01, Number(person.boxWidth) || 0.01);
   const boxHeight = Math.max(0.01, Number(person.boxHeight) || 0.01);
@@ -53,7 +55,7 @@ function FaceAvatar({ person, label }) {
   }, [person.coverFaceId]);
 
   const faceAvatarUrl = faceAvatar?.faceId === person.coverFaceId ? faceAvatar.url : null;
-  const sourceUrl = faceAvatarUrl || (person.coverFileId ? `orbit://thumbs/${person.coverFileId}_thumb.jpg` : null);
+  const sourceUrl = faceAvatarUrl || thumbnailUrl;
   const imageStyle = faceAvatarUrl
     ? { width: 144, height: 144, left: 0, top: 0, objectFit: "cover" }
     : thumbnailStyle;
@@ -68,6 +70,7 @@ function FaceAvatar({ person, label }) {
 }
 
 function FaceGridAvatar({ face, label, onSeparate, separating }) {
+  const thumbnailUrl = useThumbnailSource(face.fileId);
   const [faceAvatarUrl, setFaceAvatarUrl] = useState(null);
   const [thumbnailFailed, setThumbnailFailed] = useState(false);
   const boxWidth = Math.max(0.01, Number(face.boxWidth) || 0.01);
@@ -96,7 +99,8 @@ function FaceGridAvatar({ face, label, onSeparate, separating }) {
     return () => { cancelled = true; };
   }, [face.faceId]);
 
-  const sourceUrl = faceAvatarUrl || (!thumbnailFailed && face.fileId ? `orbit://thumbs/${face.fileId}_thumb.jpg` : null);
+  useEffect(() => setThumbnailFailed(false), [thumbnailUrl]);
+  const sourceUrl = faceAvatarUrl || (!thumbnailFailed ? thumbnailUrl : null);
 
   return (
     <button type="button" className="person-face-grid-avatar" onClick={onSeparate} disabled={separating} aria-label={label}>
@@ -139,6 +143,7 @@ const PeopleView = ({ currentSettings, onViewPerson, onCountChange }) => {
   const [decisionSaving, setDecisionSaving] = useState(false);
   const [reviewError, setReviewError] = useState(null);
   const [reviewImage, setReviewImage] = useState(null);
+  const reviewThumbnailUrl = useThumbnailSource(reviewImage?.coverFileId);
   const [reviewImageZoom, setReviewImageZoom] = useState(1);
   const [reviewImageOffset, setReviewImageOffset] = useState({ x: 0, y: 0 });
   const [bulkMode, setBulkMode] = useState(null);
@@ -952,7 +957,7 @@ const PeopleView = ({ currentSettings, onViewPerson, onCountChange }) => {
               <img
                 ref={reviewImageElementRef}
                 className="people-review-full-image"
-                src={reviewImage.coverPath ? `http://localhost:54055/files/${encodeURIComponent(reviewImage.coverPath)}` : `orbit://thumbs/${reviewImage.coverFileId}_thumb.jpg`}
+                src={reviewImage.coverPath ? `http://localhost:54055/files/${encodeURIComponent(reviewImage.coverPath)}` : reviewThumbnailUrl}
                 alt={`Full image for ${reviewImage.displayName}`}
                 draggable={false}
                 onLoad={updateReviewImageLayout}

@@ -1,0 +1,14 @@
+{
+  "origin": "Original synthetic colour quadrants and an asymmetric white mark, generated for Orbit. No photographs or third-party assets.",
+  "generator": "python scripts/create-thumbnail-fixtures.py (Pillow and pillow-heif required only for regeneration)",
+  "expectedDecodedSize": [384, 512],
+  "expectedCornerColours": ["red", "green", "blue", "yellow"],
+  "fixtures": {
+    "embedded.heic": "A 192x256 embedded preview",
+    "orientation-5.heic": "Rotation and mirroring via HEIF transformations plus EXIF orientation 5; decoded result should match embedded.heic",
+    "no-preview.heic": "No embedded thumbnail",
+    "small-preview.heic": "An embedded thumbnail too small for 200px output",
+    "multiple-previews.heic": "An undersized preview followed by a suitable preview",
+    "second-primary.heic": "A magenta first image and the quadrants as the second, primary image"
+  }
+}

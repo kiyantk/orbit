@@ -6,6 +6,19 @@ import "leaflet.markercluster/dist/MarkerCluster.Default.css";
 import "leaflet.markercluster";
 import "leaflet.heat";
 import * as topojson from "topojson-client";
+import { prioritizeThumbnail, subscribeThumbnailBatches, thumbnailSource } from "../thumbnailUpdates";
+
+function updatePopupThumbnail(popup) {
+  const image = popup?.getElement()?.querySelector(".map-popup-image");
+  const id = Number(image?.dataset.fileId);
+  if (!Number.isSafeInteger(id) || id <= 0) return;
+  const src = thumbnailSource(id);
+  image.onerror = () => { image.style.display = "none"; };
+  if (image.getAttribute("src") !== src) {
+    image.style.display = "block";
+    image.src = src;
+  }
+}
 
 // Do not use a root-relative URL here. In a packaged app the renderer uses a
 // file:// URL, where `/countries...` resolves to the drive root (for example
@@ -21,6 +34,11 @@ function getThemeColor(token, fallback) {
 const MapView = ({ mapViewType, filters, currentSettings, onRevealItem, onCountChange }) => {
   const containerRef = useRef(null);
   const mapRef = useRef(null);
+  useEffect(() => subscribeThumbnailBatches(files => {
+    const popup = mapRef.current?._popup;
+    const id = Number(popup?.getElement()?.querySelector(".map-popup-image")?.dataset.fileId);
+    if (files.some(file => file.id === id)) updatePopupThumbnail(popup);
+  }), []);
   const clusterLayer = useRef(null);
   const heatLayer = useRef(null);
   const lineLayer = useRef(null);
@@ -206,9 +224,7 @@ const MapView = ({ mapViewType, filters, currentSettings, onRevealItem, onCountC
           item_id,
           thumbnail_path,
         } = p.popup;
-        const thumbSrc = thumbnail_path
-          ? `orbit://thumbs/${item_id}_thumb.jpg`
-          : null;
+        const thumbSrc = thumbnailSource({ id: item_id, thumbnail_path });
 
         // Bind the popup when the marker is created rather than inside its
         // click handler. Leaflet can open a newly bound popup during the same
@@ -216,15 +232,8 @@ const MapView = ({ mapViewType, filters, currentSettings, onRevealItem, onCountC
         // popup lifecycle.
         marker.bindPopup(`
           <div class="map-popup-image-wrapper">
-            ${
-              thumbSrc
-                ? `<img
-                     src="${thumbSrc}"
-                     alt="${filename}"
-                     class="map-popup-image"
-                   />`
-                : ""
-            }
+            <img ${thumbSrc ? `src="${thumbSrc}"` : 'style="display:none"'}
+              data-file-id="${item_id}" alt="" class="map-popup-image" />
             <div class="map-popup-open-label">Open</div>
           </div>
 
@@ -236,6 +245,8 @@ const MapView = ({ mapViewType, filters, currentSettings, onRevealItem, onCountC
         `);
 
         marker.on("popupopen", (event) => {
+          updatePopupThumbnail(event.popup);
+          prioritizeThumbnail(item_id);
           const wrapper = event.popup
             .getElement()
             ?.querySelector(".map-popup-image-wrapper");

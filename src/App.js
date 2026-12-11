@@ -15,6 +15,7 @@ import ShuffleView from "./components/ShuffleView";
 import MemoriesView from "./components/MemoriesView";
 import PlacesView from "./components/PlacesView";
 import PeopleView from "./components/PeopleView";
+import { subscribeThumbnailBatches, useThumbnailEvents } from "./thumbnailUpdates";
 
 function hasActiveExplorerConstraint(activeFilters) {
   return Object.entries(activeFilters || {}).some(([key, value]) => {
@@ -91,12 +92,19 @@ function getThemeName(theme) {
 }
 
 const App = () => {
+  useThumbnailEvents();
   const [settings, setSettings] = useState(null);
   const [showWelcomePopup, setShowWelcomePopup] = useState(false);
   const [activeView, setActiveView] = useState(null);
   const [folderStatuses, setFolderStatuses] = useState({}); // { "C:/path": true/false }
   const [selectedSettingsTab, setSelectedSettingsTab] = useState(null);
   const [selectedItem, setSelectedItem] = useState(null);
+  useEffect(() => subscribeThumbnailBatches(files => {
+    setSelectedItem(previous => {
+      const update = files.find(file => file.id === previous?.id);
+      return update ? { ...previous, thumbnail_path: update.thumbnail_path, thumbnail_revision: update.revision } : previous;
+    });
+  }), []);
   const [selectedItemAvailable, setSelectedItemAvailable] = useState(true);
   const [isMuted, setIsMuted] = useState(true); // session-wide mute state
   const [forceFullscreen, setForceFullscreen] = useState(false);

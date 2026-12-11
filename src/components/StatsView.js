@@ -1,4 +1,5 @@
 import React, { useEffect, useState, useMemo, useCallback } from "react";
+import ThumbnailImage from "./ThumbnailImage";
 import { FontAwesomeIcon } from "@fortawesome/react-fontawesome";
 import CalendarHeatmap from "react-calendar-heatmap";
 import {
@@ -627,15 +628,12 @@ const StatsView = ({ birthDate, currentSettings, onRevealItem }) => {
                     onClick={() => onRevealItem?.(m.item)}
                     title={`View milestone ${m.milestone.toLocaleString()} in Explorer`}
                   >
-                    {m.item.thumbnail_path ? (
-                      <img
-                        src={`orbit://thumbs/${m.item.id}_thumb.jpg`}
+                      <ThumbnailImage
+                        file={m.item}
+                        fallback={<span className="milestone-gallery-no-preview">No preview</span>}
                         alt={m.item.filename}
                         draggable={false}
                       />
-                    ) : (
-                      <span className="milestone-gallery-no-preview">No preview</span>
-                    )}
                     <span className="milestone-gallery-overlay">
                       <strong>{m.milestone.toLocaleString()}</strong>
                       <span>{formatMilestoneDate(m.date)}</span>

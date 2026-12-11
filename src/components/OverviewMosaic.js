@@ -6,6 +6,7 @@ import React, {
   useMemo,
   useDeferredValue
 } from "react";
+import ThumbnailImage from "./ThumbnailImage";
 
 const GAP = 0;
 const MAX_WIDTH = 400;
@@ -28,10 +29,6 @@ function computeLayout(scale, containerWidth, totalCount) {
 // ─── Single tile ─────────────────────────────────────────────────────────────
 // Memoized so only tiles whose src changes re-render.
 const Tile = React.memo(({ item, size, onClick }) => {
-  const src = item?.thumbnail_path
-    ? `orbit://thumbs/${item.id}_thumb_64.jpg`
-    : null;
-
   return (
     <div
       onClick={onClick}
@@ -41,18 +38,17 @@ const Tile = React.memo(({ item, size, onClick }) => {
         flexShrink: 0,
         cursor: "pointer",
         overflow: "hidden",
-        backgroundColor: src
-          ? undefined
-          : item
+        backgroundColor: item
             ? "var(--color-surface-base)"
             : "var(--color-surface-sunken)",
         userSelect: "none",
       }}
     >
-      {src && (
-        <img
+      {item && (
+        <ThumbnailImage
+          file={item}
+          overview
           key={item.id}
-          src={src}
           width={size}
           height={size}
           draggable={false}

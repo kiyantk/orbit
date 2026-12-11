@@ -219,7 +219,7 @@ class FacialRecognitionService extends BackgroundIndexer {
       faces: this._faces,
       people: this._people,
       paused: this._paused,
-      suspended: this._suspended,
+      suspended: this._indexingSuspended,
       pausePending: this._pausePending,
       stopped: this._stopped,
       percentage: this._total > 0 ? Math.round((this._done / this._total) * 100) : 0,

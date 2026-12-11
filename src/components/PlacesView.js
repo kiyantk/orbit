@@ -1,4 +1,5 @@
 import React, { useState, useEffect, useRef, useCallback, useMemo } from "react";
+import { useThumbnailSource, useThumbnailRefresh } from "../thumbnailUpdates";
 import { Grid } from "react-virtualized";
 import { faMagnifyingGlass } from "@fortawesome/free-solid-svg-icons";
 import { FontAwesomeIcon } from "@fortawesome/react-fontawesome";
@@ -198,9 +199,7 @@ function fitCardTitle(el) {
 const PlaceCard = React.memo(
   ({ name, subtitle, count, countSubtitle, thumbnail, onClick, style }) => {
     const cardRef = useRef(null);
-    const thumbUrl = thumbnail
-      ? `orbit://thumbs/${thumbnail.id}_thumb.jpg`
-      : null;
+    const thumbUrl = useThumbnailSource(thumbnail?.id);
 
     useEffect(() => {
       const el = cardRef.current;
@@ -296,8 +295,13 @@ const PlacesView = ({ currentSettings, onViewPlace, onCountChange }) => {
     placesExcludeFlights,
   ]);
 
-  const fetchCountries = async () => {
-    setLoading(true);
+  useThumbnailRefresh(() => {
+    const fetch = { Countries: fetchCountries, Regions: fetchRegions, Cities: fetchCities }[selectedTab];
+    return fetch?.(true);
+  });
+
+  const fetchCountries = async (background = false) => {
+    if (!background) setLoading(true);
     try {
       const res = await window.electron.ipcRenderer.invoke(
         "location:get-countries",
@@ -316,13 +320,13 @@ const PlacesView = ({ currentSettings, onViewPlace, onCountChange }) => {
       );
       setItems(mergeAdjacentPlaceItems(enriched, placesChronological));
     } finally {
-      setLoading(false);
+      if (!background) setLoading(false);
     }
   };
 
-  const fetchRegions = async () => {
+  const fetchRegions = async (background = false) => {
     if (!iso3166) return;
-    setLoading(true);
+    if (!background) setLoading(true);
 
     try {
       const res = await window.electron.ipcRenderer.invoke(
@@ -358,12 +362,12 @@ const PlacesView = ({ currentSettings, onViewPlace, onCountChange }) => {
 
       setItems(mergeAdjacentPlaceItems(enriched, placesChronological));
     } finally {
-      setLoading(false);
+      if (!background) setLoading(false);
     }
   };
 
-  const fetchCities = async () => {
-    setLoading(true);
+  const fetchCities = async (background = false) => {
+    if (!background) setLoading(true);
 
     try {
       const res = await window.electron.ipcRenderer.invoke(
@@ -406,7 +410,7 @@ const PlacesView = ({ currentSettings, onViewPlace, onCountChange }) => {
 
       setItems(mergeAdjacentPlaceItems(enriched, placesChronological));
     } finally {
-      setLoading(false);
+      if (!background) setLoading(false);
     }
   };
 

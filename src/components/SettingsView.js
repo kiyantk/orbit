@@ -20,7 +20,7 @@ import {
   faIdCardClip,
 } from "@fortawesome/free-solid-svg-icons";
 import FolderList from "./FolderList";
-import HeicPopup from "./HeicPopup";
+import ThumbnailStatus from "./ThumbnailStatus";
 import Popup from "./Popup";
 import ConfirmPopup from "./ConfirmPopup";
 import {
@@ -598,8 +598,6 @@ const SettingsView = ({
   });
   const [isIndexing, setIsIndexing] = useState(false);
   const [indexingStatus, setIndexingStatus] = useState(null);
-  const [missingHeicFiles, setMissingHeicFiles] = useState([]);
-  const [showHeicPopup, setShowHeicPopup] = useState(false);
   const [showToolsPopup, setShowToolsPopup] = useState(false);
   const [showPreviewMetadataPopup, setShowPreviewMetadataPopup] =
     useState(false);
@@ -728,15 +726,6 @@ const SettingsView = ({
     setSettings((prev) => ({ ...prev, ...patch }));
   }, []);
 
-  const refreshMissingHeicFiles = useCallback(async () => {
-    try {
-      const res = await ipc("fetch-heic-missing-thumbnails");
-      if (res.success) setMissingHeicFiles(res.files);
-    } catch (err) {
-      console.error("Error fetching HEIC files without thumbnails:", err);
-    }
-  }, [ipc]);
-
   const handleCheckbox = (key) => (e) =>
     updateSettings({ [key]: e.target.checked });
   const handleSelect = (key) => (e) =>
@@ -845,10 +834,6 @@ const SettingsView = ({
   }, [settings]); // eslint-disable-line react-hooks/exhaustive-deps
 
   useEffect(() => {
-    refreshMissingHeicFiles();
-  }, [settings.indexedFolders, refreshMissingHeicFiles]);
-
-  useEffect(() => {
     const handleProgress = (data) => {
       if (data && typeof data === "object") {
         const { filename, processed, total, percentage } = data;
@@ -878,7 +863,6 @@ const SettingsView = ({
     try {
       const result = await ipc("index-files", folders);
       if (result.success) {
-        await refreshMissingHeicFiles();
         setIndexingStatus(null);
       } else {
         setIndexingStatus(`Error: ${result.error}`);
@@ -997,13 +981,8 @@ const SettingsView = ({
     [ipc],
   );
 
-  const fixThumbnails = () =>
-    runTool("fix-thumbnails", "Fixing thumbnails", async () => {
-      await runTool(
-        "generate-derived-thumbnails",
-        "Generating 64px thumbnails",
-      );
-    });
+  const fixThumbnails = () => runTool("fix-thumbnails", "Queuing thumbnail verification");
+  const retryFailedThumbnails = () => runTool("thumbnail-retry-failed", "Queuing failed thumbnails");
   const fixIDs = () => runTool("fix-media-ids", "Fixing media IDs");
   const detectScreenshots = () =>
     runTool("detect-screenshots", "Re-detecting capture types");
@@ -1690,7 +1669,9 @@ const SettingsView = ({
                   <span>Don't close the app</span>
                 </div>
               )}
-              <h3 style={{ marginTop: 18, paddingTop: 12, borderTop: "1px solid var(--color-border-subtle)" }}>Smart Search</h3>
+              <h3 style={{ marginTop: 18, paddingTop: 12, borderTop: "1px solid var(--color-border-subtle)" }}>Thumbnails</h3>
+              <div style={{ marginTop: 10 }}><ThumbnailStatus /></div>
+              <h3 style={{ marginTop: 18 }}>Smart Search</h3>
               {/* ── Smart Search Status ── */}
               <div style={{ marginTop: 10 }}>
                 <SmartSearchStatus />
@@ -2219,12 +2200,6 @@ const SettingsView = ({
       </div>
 
       {/* ── Popups ── */}
-      {showHeicPopup && (
-        <HeicPopup
-          missingFiles={missingHeicFiles}
-          onClose={() => setShowHeicPopup(false)}
-        />
-      )}
       {showPreviewMetadataPopup && (
         <Popup
           title="Preview metadata"
@@ -2305,11 +2280,16 @@ const SettingsView = ({
               },
               {
                 label: "Verify Thumbnails",
-                description: "Generate missing thumbnails and create smaller previews for the Explorer overview.",
+                description: "Queue verification and background repair of thumbnails and smaller overview previews.",
                 action: () => {
                   setShowToolsPopup(false);
                   fixThumbnails();
                 },
+              },
+              {
+                label: "Retry failed thumbnails",
+                description: "Queue another attempt for failed thumbnails and unavailable sources. Paused generation stays paused.",
+                action: retryFailedThumbnails,
               },
               {
                 label: "Re-detect capture types",
@@ -2336,15 +2316,6 @@ const SettingsView = ({
                 label: "Rebuild Facial Recognition",
                 description: "Clear detected faces and People groups, then scan your library again.",
                 action: rebuildFacialRecognition,
-              },
-              {
-                label: "Generate HEIC Thumbnails",
-                description: "Open the guided steps to create and apply missing HEIC thumbnails.",
-                action: async () => {
-                  setShowToolsPopup(false);
-                  await refreshMissingHeicFiles();
-                  setShowHeicPopup(true);
-                },
               },
               {
                 label: "Refresh Metadata",

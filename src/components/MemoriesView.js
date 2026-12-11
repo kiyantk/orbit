@@ -4,6 +4,8 @@ import React, { useState, useEffect, useRef, useCallback, useMemo } from "react"
 import { Grid } from "react-virtualized";
 import Popup from "./Popup";
 import MemoryContextMenu from "./MemoryContextMenu";
+import ThumbnailImage from "./ThumbnailImage";
+import { thumbnailSource, useThumbnailRefresh } from "../thumbnailUpdates";
 import "react-virtualized/styles.css";
 
 const MEMORY_CARD_SIZE = 200;
@@ -15,12 +17,11 @@ const MEMORY_SCROLLBAR_GUTTER = 20;
 const ThumbnailStrip = React.memo(({ thumbnails = [] }) => (
   <div className="memory-thumbs">
     {thumbnails.map((t) => (
-      <img
+      <ThumbnailImage
         key={t.id}
-        src={`orbit://thumbs/${t.id}_thumb.jpg`}
+        file={t.id}
         draggable={false}
         alt=""
-        onError={(e) => (e.currentTarget.style.display = "none")}
       />
     ))}
   </div>
@@ -270,7 +271,7 @@ const MemoriesView = ({
     }
 
     return {
-      backgroundImage: `url(orbit://thumbs/${thumb.id}_thumb.jpg)`,
+      backgroundImage: `url(${thumbnailSource(thumb.id)})`,
       backgroundSize: "cover",
       backgroundPosition: "center",
       backgroundRepeat: "no-repeat",
@@ -309,9 +310,15 @@ const MemoriesView = ({
     if (selectedTab === "On This Day") fetchOnThisDay();
   }, [selectedTab]);
 
-  const fetchAll = async () => {
+  useThumbnailRefresh(() => {
+    const fetch = { All: fetchAll, Years: fetchYears, Months: fetchMonths, Vacations: fetchVacations,
+      Trips: fetchTrips, Custom: fetchCustomMemories, "On This Day": fetchOnThisDay }[selectedTab];
+    return fetch?.(true);
+  });
+
+  const fetchAll = async (background = false) => {
     try {
-      setLoading(true);
+      if (!background) setLoading(true);
       const [yearRows, monthRows, tripRows, memoryRows] = await Promise.all([
         window.electron.ipcRenderer.invoke("fetch-years"),
         window.electron.ipcRenderer.invoke("fetch-months"),
@@ -325,55 +332,55 @@ const MemoriesView = ({
       setMonths(monthRows);
       setTrips(convertedTrips);
       setCustomMemories(memoryRows);
-      setLoading(false);
+      if (!background) setLoading(false);
     } catch (err) {
       console.error("Failed to fetch all memories:", err);
     }
   };
 
-  const fetchYears = async () => {
+  const fetchYears = async (background = false) => {
     try {
-      setLoading(true);
+      if (!background) setLoading(true);
       const rows = await window.electron.ipcRenderer.invoke("fetch-years");
       setYears(rows);
-      setLoading(false);
+      if (!background) setLoading(false);
     } catch (err) {
       console.error("Failed to fetch years:", err);
     }
   };
 
-  const fetchMonths = async () => {
+  const fetchMonths = async (background = false) => {
     try {
-      setLoading(true);
+      if (!background) setLoading(true);
       const rows = await window.electron.ipcRenderer.invoke("fetch-months");
       setMonths(rows);
-      setLoading(false);
+      if (!background) setLoading(false);
     } catch (err) {
       console.error("Failed to fetch months:", err);
     }
   };
 
-  const fetchCustomMemories = async () => {
+  const fetchCustomMemories = async (background = false) => {
     try {
-      setLoading(true);
+      if (!background) setLoading(true);
       const rows = await window.electron.ipcRenderer.invoke("fetch-memories");
       setCustomMemories(rows);
-      setLoading(false);
+      if (!background) setLoading(false);
     } catch (err) {
       console.error("Failed to fetch custom memories:", err);
     }
   };
 
-  const fetchOnThisDay = async () => {
+  const fetchOnThisDay = async (background = false) => {
     try {
-      setLoading(true);
+      if (!background) setLoading(true);
       const rows =
         await window.electron.ipcRenderer.invoke("fetch-on-this-day");
       setOnThisDay(rows);
-      setLoading(false);
+      if (!background) setLoading(false);
     } catch (err) {
       console.error("Failed to fetch on this day:", err);
-      setLoading(false);
+      if (!background) setLoading(false);
     }
   };
 
@@ -393,22 +400,22 @@ const MemoriesView = ({
     );
   };
 
-  const fetchVacations = async () => {
-    setLoading(true);
+  const fetchVacations = async (background = false) => {
+    if (!background) setLoading(true);
     let rows = await window.electron.ipcRenderer.invoke("fetch-trips");
     rows = await convertTripCountries(rows);
     setVacations(rows);
-    setLoading(false);
+    if (!background) setLoading(false);
   };
 
-  const fetchTrips = async () => {
-    setLoading(true);
+  const fetchTrips = async (background = false) => {
+    if (!background) setLoading(true);
     let rows = await window.electron.ipcRenderer.invoke("fetch-trips", {
       minTripPhotos: 10,
     });
     rows = await convertTripCountries(rows);
     setTrips(rows);
-    setLoading(false);
+    if (!background) setLoading(false);
   };
 
   const openCustomMemory = useCallback((memory) => {

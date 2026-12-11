@@ -95,7 +95,7 @@ class LocationService extends BackgroundIndexer {
       total:      this._total,
       done:       this._done,
       paused:     this._paused,
-      suspended:  this._suspended,
+      suspended:  this._indexingSuspended,
       pausePending: this._pausePending,
       stopped:    this._stopped,
       selectionMode: this._selectionMode,
@@ -155,7 +155,7 @@ class LocationService extends BackgroundIndexer {
             total:      msg.total,
             done:       msg.done,
             paused:     this._paused,
-            suspended:  this._suspended,
+            suspended:  this._indexingSuspended,
             pausePending: this._pausePending,
             percentage: msg.percentage,
           });

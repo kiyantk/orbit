@@ -2,6 +2,7 @@
 class BackgroundIndexer {
   constructor() {
     this._suspended = false;
+    this._indexingSuspended = false;
     this._startDeferred = false;
     this._suspendRequest = null;
     this._nextSuspendRequestId = 1;
@@ -63,13 +64,18 @@ class BackgroundIndexer {
       this.start();
     }
   }
+
+  setIndexingActive(active) {
+    this._indexingSuspended = active;
+  }
 }
 
 class BackgroundIndexingCoordinator {
   constructor() {
     this._services = new Set();
     this._activeRuns = 0;
-    this._suspending = null;
+    this._writerRuns = 0;
+    this._suspensions = new Map();
   }
 
   get active() {
@@ -80,22 +86,49 @@ class BackgroundIndexingCoordinator {
   // introduce a new writer while file indexing is already in progress.
   register(service) {
     this._services.add(service);
-    if (this.active) service.suspendIndexing();
+    service.setIndexingActive?.(this.active);
+    if (this._writerRuns) this._suspend(service);
   }
 
-  async run(task) {
-    this._activeRuns++;
+  _suspend(service) {
+    let promise;
+    try { promise = Promise.resolve(service.suspendIndexing()); }
+    catch (error) { promise = Promise.reject(error); }
+    // Registration is synchronous; the next drain observes any rejection.
+    promise.catch(() => {});
+    this._suspensions.set(service, promise);
+  }
+
+  run(task) {
+    return this._run(task, true);
+  }
+
+  withWriterBarrier(task) {
+    return this._run(task, false);
+  }
+
+  async _run(task, indexing) {
+    this._writerRuns++;
+    if (indexing && ++this._activeRuns === 1) {
+      for (const service of this._services) service.setIndexingActive?.(true);
+    }
     try {
-      if (this._activeRuns === 1) {
-        this._suspending = Promise.all(
-          [...this._services].map((service) => service.suspendIndexing()),
-        );
+      if (this._writerRuns === 1) {
+        for (const service of this._services) this._suspend(service);
       }
-      await this._suspending;
+      // Include services registered while the original writers were draining.
+      let size;
+      do {
+        size = this._suspensions.size;
+        await Promise.all(this._suspensions.values());
+      } while (size !== this._suspensions.size);
       return await task();
     } finally {
-      if (--this._activeRuns === 0) {
-        this._suspending = null;
+      if (indexing && --this._activeRuns === 0) {
+        for (const service of this._services) service.setIndexingActive?.(false);
+      }
+      if (--this._writerRuns === 0) {
+        this._suspensions.clear();
         for (const service of this._services) service.resumeIndexing();
       }
     }

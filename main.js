@@ -31,6 +31,10 @@ const OcrService = requireAppModule("ocr-service");
 const FacialRecognitionService = requireAppModule("facial-recognition-service");
 const { ResourceManager } = requireAppModule("resource-manager");
 const { BackgroundIndexingCoordinator } = requireAppModule("background-indexing");
+const { summarizeThumbnailError } = requireAppModule("thumbnail-engine");
+const { ThumbnailService } = requireAppModule("thumbnail-service");
+const { ensureThumbnailSchema, ensureThumbnailJob } = requireAppModule("thumbnail-schema");
+const { createVisualAssetHandler } = requireAppModule("thumbnail-protocol");
 const backgroundIndexing = new BackgroundIndexingCoordinator();
 const {
   LOCATION_METADATA_TABLE,
@@ -67,6 +71,7 @@ let locationService  = null;
 let ocrService = null;
 let facialRecognitionService = null;
 let resourceManager = null;
+let thumbnailService = null;
 
 /**
  * Return a file that is bundled with the application in both development and
@@ -201,6 +206,7 @@ app.whenReady().then(() => {
     setTimeout(startLocationService,  5000);
     setTimeout(startOcrService,       7000);
     setTimeout(startFacialRecognitionService, 9000);
+    startThumbnailService();
   });
 
   // mainWindow.once("ready-to-show", () => {
@@ -235,23 +241,7 @@ app.whenReady().then(() => {
 
   // Serve cached visual assets via orbit://thumbs/<filename> and
   // orbit://faces/<filename>.
-  protocol.handle("orbit", async (request) => {
-    try {
-      const url = new URL(request.url);
-      const pathname = url.pathname.replace(/^\/+/, ""); // strip leading slashes
-      const directory = url.hostname === "faces" ? "face-crops" : "thumbnails";
-      const filePath = path.join(dataDir, directory, pathname);
-
-      return new Response(fs.readFileSync(filePath), {
-        headers: {
-          "Content-Type": "image/jpeg", // you can use mime.getType(filePath) if you want
-        },
-      });
-    } catch (err) {
-      console.error("orbit protocol error:", err);
-      return new Response("Not Found", { status: 404 });
-    }
-  });
+  protocol.handle("orbit", createVisualAssetHandler(dataDir));
 
   const express = require("express");
   const appServer = express();
@@ -769,6 +759,7 @@ function initDatabase() {
     CREATE INDEX IF NOT EXISTS idx_files_size ON files(size);
     CREATE INDEX IF NOT EXISTS idx_files_created ON files(created);
   `);
+    ensureThumbnailSchema(db);
   }
 }
 
@@ -856,6 +847,37 @@ function startEmbeddingService() {
   }
   embeddingService.start();
 }
+
+function startThumbnailService() {
+  if (thumbnailService) return thumbnailService;
+  initDatabase();
+  thumbnailService = new ThumbnailService({
+    db, dataDir, coordinator: backgroundIndexing, dbWriteLimit,
+    ffmpegPath: getFfmpegExecutablePath(),
+    onStatus: (status) => {
+      if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send("thumbnail-status", status);
+    },
+    onReady: (files) => {
+      if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send("thumbnails-ready", files);
+    },
+  });
+  thumbnailService.start().catch(error => console.error("Thumbnail service startup:", error));
+  return thumbnailService;
+}
+
+ipcMain.handle("thumbnail-status", () => startThumbnailService().getStatus());
+ipcMain.handle("thumbnail-pause", () => startThumbnailService().setPaused(true));
+ipcMain.handle("thumbnail-resume", () => startThumbnailService().setPaused(false));
+ipcMain.handle("thumbnail-retry-failed", async () => ({
+  ...await startThumbnailService().retryFailed(),
+  success: true,
+  message: "Failed thumbnails queued for retry.",
+}));
+ipcMain.handle("thumbnail-prioritize", (_event, ids) => {
+  const service = startThumbnailService();
+  service.prioritize(ids);
+  return { success: true, files: service.getReadiness(ids) };
+});
 
 function startLocationService() {
   if (locationService) return;
@@ -1892,232 +1914,9 @@ ipcMain.handle("refresh-file-metadata", async (event, payload = {}) => {
   }
 });
 
-async function generateThumbnail(filePath, id) {
-  const ext = path.extname(filePath).toLowerCase();
-  const imageExtensions = [
-    ".jpg",
-    ".jpeg",
-    ".png",
-    ".gif",
-    ".bmp",
-    ".tiff",
-    ".tif",
-    ".webp",
-  ];
-  const videoExtensions = [
-    ".mp4",
-    ".mov",
-    ".avi",
-    ".mkv",
-    ".webm",
-    ".wmv",
-    ".3gp",
-    ".flv",
-  ];
-  const rawExtensions = [
-    ".dng",
-    ".cr2",
-    ".nef",
-    ".arw",
-    ".orf",
-    ".rw2",
-    ".raw",
-    ".raf",
-    ".pef",
-    ".srw",
-    ".x3f",
-    ".kdc",
-    ".dcr",
-    ".mrw",
-    ".erf",
-    ".3fr",
-    ".mef",
-    ".rwl",
-    ".iiq",
-  ];
-
-  const thumbnailsDir = path.join(dataDir, "thumbnails");
-  if (!fs.existsSync(thumbnailsDir))
-    fs.mkdirSync(thumbnailsDir, { recursive: true });
-
-  const thumbnailFilename = `${id}_thumb.jpg`;
-  const thumbnailPath = path.join(thumbnailsDir, thumbnailFilename);
-
-  try {
-    if (imageExtensions.includes(ext)) {
-      // --- Image thumbnails ---
-      await sharp(filePath, { failOnError: false })
-        .rotate()
-        .resize(200, 200, { fit: "inside", withoutEnlargement: true })
-        .jpeg({ quality: 80 })
-        .toFile(thumbnailPath);
-
-      return thumbnailPath;
-    } else if (rawExtensions.includes(ext)) {
-      try {
-        const dcraw = require("dcraw");
-        const rawBuffer = fs.readFileSync(filePath);
-        const jpegBuffer = dcraw(rawBuffer, { extractThumbnail: true });
-        // Pipe through sharp to resize to thumbnail dimensions
-        await sharp(jpegBuffer, { failOnError: false })
-          .rotate()
-          .resize(200, 200, { fit: "inside", withoutEnlargement: true })
-          .jpeg({ quality: 80 })
-          .toFile(thumbnailPath);
-        return thumbnailPath;
-      } catch (err) {
-        console.warn(`RAW thumbnail failed for ${filePath}:`, err.message);
-        return null;
-      }
-    } else if (videoExtensions.includes(ext)) {
-      // --- Video thumbnails ---
-      await new Promise((resolve, reject) => {
-        ffmpeg(filePath)
-          .on("end", resolve)
-          .on("error", reject)
-          .screenshots({
-            timestamps: ["10%"], // capture a frame ~10% into the video
-            filename: thumbnailFilename,
-            folder: thumbnailsDir,
-            size: "200x?",
-          });
-      });
-
-      return thumbnailPath;
-    } else {
-      return null; // unsupported file type
-    }
-  } catch (err) {
-    console.warn(
-      `Thumbnail skipped for ${filePath}: ${summarizeThumbnailError(err)}`,
-    );
-    return null;
-  }
-}
-
-function summarizeThumbnailError(error) {
-  const message = String(error?.message || error || "Unknown error");
-  const usefulLine = message
-    .split(/\r?\n/)
-    .find(
-      (line) =>
-        /moov atom not found|invalid data found|permission denied|no such file/i.test(
-          line,
-        ),
-    );
-
-  return (usefulLine || message.split(/\r?\n/)[0]).trim();
-}
-
 ipcMain.handle("minimize-app", (event) => {
   const win = BrowserWindow.fromWebContents(event.sender);
   win.minimize();
-});
-
-ipcMain.handle("fetch-heic-missing-thumbnails", async () => {
-  initDatabase();
-  const rows = db
-    .prepare(
-      `
-    SELECT id, path FROM files WHERE extension = '.heic' AND thumbnail_path IS NULL
-  `,
-    )
-    .all();
-  return { success: true, files: rows };
-});
-
-ipcMain.handle("cleanup-heic-temp", async () => {
-  try {
-    const thumbsPath = path.join(dataDir, "thumbs");
-    const jsonPath = path.join(dataDir, "heic_missing.json");
-    const scriptPath = path.join(dataDir, "generate_heic_thumbs.py");
-
-    if (fs.existsSync(thumbsPath)) {
-      fs.rmSync(thumbsPath, { recursive: true, force: true });
-    }
-    if (fs.existsSync(jsonPath)) {
-      fs.unlinkSync(jsonPath);
-    }
-    if (fs.existsSync(scriptPath)) {
-      fs.unlinkSync(scriptPath);
-    }
-
-    return { success: true };
-  } catch (err) {
-    console.error("Failed cleanup:", err);
-    return { success: false, error: err.message };
-  }
-});
-
-ipcMain.handle("generate-heic-script", async (event, files) => {
-  const thumbsPath = path.join(dataDir, "thumbs");
-  const tempJsonPath = path.join(dataDir, "heic_missing.json");
-  const tempScriptPath = path.join(dataDir, "generate_heic_thumbs.py");
-
-  // 🧹 cleanup old files first
-  [thumbsPath, tempJsonPath, tempScriptPath].forEach((p) => {
-    if (fs.existsSync(p)) {
-      fs.rmSync(p, { recursive: true, force: true });
-    }
-  });
-  const jsonPath = path.join(dataDir, "heic_missing.json");
-  fs.writeFileSync(jsonPath, JSON.stringify(files, null, 2));
-
-  const pythonScriptPath = path.join(dataDir, "generate_heic_thumbs.py");
-  fs.writeFileSync(
-    pythonScriptPath,
-    `
-import json
-import os
-from PIL import Image
-import pillow_heif
-from concurrent.futures import ProcessPoolExecutor, as_completed
-
-# Register HEIC plugin
-pillow_heif.register_heif_opener()
-
-def generate_thumbnail(entry, thumbs_dir):
-    file_id = entry["id"]
-    file_path = entry["path"]
-    try:
-        img = Image.open(file_path)  # Pillow handles HEIC directly
-        img.thumbnail((200, 200))
-        out_path = os.path.join(thumbs_dir, f"{file_id}_thumb.jpg")
-        img.save(out_path, "JPEG", quality=80)
-        return f"Generated thumbnail for {file_path}"
-    except Exception as e:
-        return f"Failed: {file_path} -> {e}"
-
-def main():
-    script_dir = os.path.dirname(os.path.abspath(__file__))
-    json_file = os.path.join(script_dir, "heic_missing.json")
-    with open(json_file, "r") as f:
-        data = json.load(f)
-
-    thumbs_dir = os.path.join(os.getcwd(), "thumbs")
-    os.makedirs(thumbs_dir, exist_ok=True)
-
-    # Use half the available cores by default (but at least 1)
-    cpu_count = os.cpu_count() or 4
-    max_workers = max(1, cpu_count // 2)
-    print(f"Using {max_workers} parallel workers...")
-
-    with ProcessPoolExecutor(max_workers=max_workers) as executor:
-        futures = [executor.submit(generate_thumbnail, entry, thumbs_dir) for entry in data]
-        for future in as_completed(futures):
-            print(future.result())
-
-    print("Done!")
-
-if __name__ == "__main__":
-    main()
-`,
-  );
-
-  shell.showItemInFolder(pythonScriptPath); // highlight file in Explorer
-  shell.showItemInFolder(jsonPath);
-
-  return { success: true, message: "Python script and JSON ready!" };
 });
 
 // Metadata extraction using exiftool
@@ -2409,7 +2208,6 @@ const pLimit = require("p-limit");
 const os = require("os");
 const cpuCount = os.cpus().length;
 const METADATA_CONCURRENCY = Math.max(1, Math.floor(cpuCount / 2)); // 1 task per 2 cores
-const THUMBNAIL_CONCURRENCY = Math.max(1, Math.floor(cpuCount / 3)); // 1 task per 3 cores
 const BATCH_SIZE = 1000; // insert batch size
 const dbWriteLimit = pLimit(1);
 const faceAvatarLimit = pLimit(2);
@@ -2575,7 +2373,7 @@ async function indexFilesRecursively(
   progressCallback,
 ) {
   const insertStmt = db.prepare(`
-    INSERT OR REPLACE INTO files 
+    INSERT OR IGNORE INTO files
     (media_id, filename, path, size, created, modified, extension, folder_path,
      file_type, capture_type, device_model, camera_make, camera_model, width, height,
      orientation, latitude, longitude, altitude, create_date, create_date_local, thumbnail_path,
@@ -2585,7 +2383,6 @@ async function indexFilesRecursively(
   `);
 
   const limitMetadata = pLimit(METADATA_CONCURRENCY);
-  const limitThumb = pLimit(THUMBNAIL_CONCURRENCY);
 
   let batchRows = [];
   let processed = 0;
@@ -2627,7 +2424,7 @@ async function indexFilesRecursively(
     });
 
     if (batchRows.length >= BATCH_SIZE) {
-      await insertBatch(batchRows, insertStmt, rootFolder, limitThumb);
+      await insertBatch(batchRows, insertStmt, rootFolder);
       for (const row of batchRows) existingPaths.add(row.fullPath);
       batchRows = [];
     }
@@ -2637,7 +2434,7 @@ async function indexFilesRecursively(
   }
 
   if (batchRows.length > 0) {
-    await insertBatch(batchRows, insertStmt, rootFolder, limitThumb);
+    await insertBatch(batchRows, insertStmt, rootFolder);
     for (const row of batchRows) existingPaths.add(row.fullPath);
     // processed += batchRows.length;
     progressCallback?.(processed);
@@ -2798,40 +2595,7 @@ function ageOnDate(birthDate, epochSeconds) {
 
 ipcMain.handle("fix-thumbnails", async () => {
   try {
-    const limitThumb = pLimit(THUMBNAIL_CONCURRENCY);
-
-    // Find all rows without thumbnails
-    const rows = db
-      .prepare(
-        "SELECT id, path, folder_path FROM files WHERE thumbnail_path IS NULL",
-      )
-      .all();
-
-    if (rows.length === 0) {
-      return { success: true, message: "No missing thumbnails found." };
-    }
-
-    for (const row of rows) {
-      try {
-        const thumbPath = await limitThumb(() =>
-          generateThumbnail(row.path, row.id),
-        );
-
-        if (thumbPath) {
-          db.prepare("UPDATE files SET thumbnail_path = ? WHERE id = ?").run(
-            thumbPath,
-            row.id,
-          );
-        }
-      } catch (err) {
-        console.error(`Failed to generate thumbnail for ${row.path}:`, err);
-      }
-    }
-
-    return {
-      success: true,
-      message: `Thumbnails fixed for ${rows.length} files.`,
-    };
+    return startThumbnailService().requestRepair();
   } catch (err) {
     console.error(err);
     return { success: false, error: err.message };
@@ -2891,91 +2655,9 @@ ipcMain.handle("detect-screenshots", async () => {
   }
 });
 
-ipcMain.handle("generate-derived-thumbnails", async (event, size = 64) => {
-  try {
-    const pLimit = require("p-limit");
-    const limit = pLimit(THUMBNAIL_CONCURRENCY);
-
-    const path = require("path");
-    const fs = require("fs");
-
-    const thumbnailsDir = path.join(dataDir, "thumbnails");
-
-    // Get all files that already have a base thumbnail
-    const rows = db
-      .prepare(
-        `
-        SELECT id, thumbnail_path
-        FROM files
-        WHERE thumbnail_path IS NOT NULL
-      `,
-      )
-      .all();
-
-    if (rows.length === 0) {
-      return { success: true, message: "No base thumbnails found." };
-    }
-
-    let created = 0;
-    let skipped = 0;
-
-    const tasks = rows.map((row) =>
-  limit(async () => {
-    try {
-      const baseThumb = path.join(
-        thumbnailsDir,
-        `${row.id}_thumb.jpg`,
-      );
-
-      const derivedPath = path.join(
-        thumbnailsDir,
-        `${row.id}_thumb_${size}.jpg`,
-      );
-
-      // Skip if base doesn't exist
-      if (!fs.existsSync(baseThumb)) {
-        skipped++;
-        return;
-      }
-
-      // Skip if already exists
-      if (fs.existsSync(derivedPath)) {
-        skipped++;
-        return;
-      }
-
-      await sharp(baseThumb)
-        .resize(size, size, {
-          fit: "inside",
-          withoutEnlargement: true,
-        })
-        .jpeg({ quality: 70 })
-        .toFile(derivedPath);
-
-      created++;
-    } catch (err) {
-      console.error(`Failed derived thumbnail for id=${row.id}`, err);
-    }
-  }),
-);
-
-    await Promise.all(tasks);
-
-    return {
-      success: true,
-      message: `Derived ${size}px thumbnails created.`,
-      created,
-      skipped,
-      total: rows.length,
-    };
-  } catch (err) {
-    console.error(err);
-    return { success: false, error: err.message };
-  }
-});
-
-// Helper function for batch insert + thumbnail generation
-async function insertBatch(rows, insertStmt, rootFolder, limitThumb) {
+// Commit file records and their durable work together; decoding never blocks a scan.
+async function insertBatch(rows, insertStmt, rootFolder) {
+  startThumbnailService();
   // Transactional insert
   await dbWriteLimit(async () => {
     const insertMany = db.transaction((batch) => {
@@ -3024,7 +2706,13 @@ async function insertBatch(rows, insertStmt, rootFolder, limitThumb) {
             row.metadata.focal_length_35mm,
             row.metadata.country,
           );
-          row.id = info.lastInsertRowid;
+          const file = info.changes ? {
+            id: Number(info.lastInsertRowid), path: row.fullPath, size: row.stats.size,
+            modified: Math.floor(row.stats.mtimeMs / 1000), folder_path: rootFolder,
+            file_type: row.metadata.file_type,
+          } : db.prepare("SELECT * FROM files WHERE path = ?").get(row.fullPath);
+          row.id = file.id;
+          ensureThumbnailJob(db, file);
         } catch (err) {
           console.error("Error inserting row:", {
             row: row,
@@ -3039,45 +2727,7 @@ async function insertBatch(rows, insertStmt, rootFolder, limitThumb) {
     insertMany(rows);
   });
 
-  // Generate thumbnails concurrently
-  const thumbsToUpdate = [];
-  const thumbnailResults = await Promise.allSettled(
-    rows
-      .filter((r) => ["image", "video"].includes(r.metadata.file_type))
-      .map((r) =>
-        limitThumb(async () => {
-          const thumbPath = await generateThumbnail(r.fullPath, r.id);
-          if (thumbPath) {
-            thumbsToUpdate.push({ id: r.id, thumbPath });
-          }
-        }),
-      ),
-  );
-
-  // Thumbnail generation is optional. A corrupt or unsupported media file must
-  // never interrupt the database insert or the rest of the indexing run.
-  for (const result of thumbnailResults) {
-    if (result.status === "rejected") {
-      console.warn(
-        `Thumbnail task skipped: ${summarizeThumbnailError(result.reason)}`,
-      );
-    }
-  }
-
-  if (thumbsToUpdate.length > 0) {
-    // Prepare once, reuse in a single transaction
-    await dbWriteLimit(() => {
-      const updateStmt = db.prepare(
-        `UPDATE files SET thumbnail_path = ? WHERE id = ?`,
-      );
-      const updateMany = db.transaction((updates) => {
-        for (const u of updates) {
-          updateStmt.run(u.thumbPath, u.id);
-        }
-      });
-      updateMany(thumbsToUpdate);
-    });
-  }
+  thumbnailService.wake();
 }
 
 ipcMain.handle("check-folders", async (event, folders) => {
@@ -3092,81 +2742,78 @@ ipcMain.handle("check-folders", async (event, folders) => {
   return results;
 });
 
+function removeCachedThumbnails(id) {
+  for (const suffix of ["_thumb.jpg", "_thumb_64.jpg"]) {
+    try { fs.unlinkSync(path.join(dataDir, "thumbnails", `${id}${suffix}`)); }
+    catch (error) {
+      if (error.code !== "ENOENT") console.warn("Thumbnail removal:", error.message);
+    }
+  }
+}
+
 ipcMain.handle("remove-folder-data", async (event, folderPath) => {
   try {
     initDatabase();
+    return await startThumbnailService().write(() => {
 
-    // Get all files in this folder
-    const files = db
-      .prepare("SELECT id, thumbnail_path FROM files WHERE folder_path = ?")
-      .all(folderPath);
+      // Get all files in this folder
+      const files = db
+        .prepare("SELECT id, thumbnail_path FROM files WHERE folder_path = ?")
+        .all(folderPath);
 
-    const fileIds = new Set(files.map((f) => f.id));
+      const fileIds = new Set(files.map((f) => f.id));
 
-    // Delete thumbnails from disk
-    for (const { thumbnail_path } of files) {
-      if (thumbnail_path && fs.existsSync(thumbnail_path)) {
-        try {
-          fs.unlinkSync(thumbnail_path);
-        } catch (err) {
-          console.warn(
-            "Failed to delete thumbnail:",
-            thumbnail_path,
-            err.message,
-          );
+      db.transaction(() => {
+        // OCR is derived data. Keep its FTS triggers in sync before removing
+        // the source file rows (older databases may not have the table yet).
+        if (db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'ocr_index'").get()) {
+          db.prepare("DELETE FROM ocr_index WHERE file_id IN (SELECT id FROM files WHERE folder_path = ?)").run(folderPath);
         }
-      }
-    }
+        removeFacialRecognitionDataForFiles([...fileIds]);
+        // Delete files from DB
+        db.prepare("DELETE FROM files WHERE folder_path = ?").run(folderPath);
 
-    db.transaction(() => {
-      // OCR is derived data. Keep its FTS triggers in sync before removing
-      // the source file rows (older databases may not have the table yet).
-      if (db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'ocr_index'").get()) {
-        db.prepare("DELETE FROM ocr_index WHERE file_id IN (SELECT id FROM files WHERE folder_path = ?)").run(folderPath);
-      }
-      removeFacialRecognitionDataForFiles([...fileIds]);
-      // Delete files from DB
-      db.prepare("DELETE FROM files WHERE folder_path = ?").run(folderPath);
+        // Delete folder record
+        db.prepare("DELETE FROM folders WHERE path = ?").run(folderPath);
 
-      // Delete folder record
-      db.prepare("DELETE FROM folders WHERE path = ?").run(folderPath);
+        // Delete removed_files entries from this source
+        db.prepare("DELETE FROM removed_files WHERE folder_path = ?").run(
+          folderPath,
+        );
 
-      // Delete removed_files entries from this source
-      db.prepare("DELETE FROM removed_files WHERE folder_path = ?").run(
-        folderPath,
-      );
-
-      // Clean up tags
-      const allTags = db.prepare("SELECT id, media_ids FROM tags").all();
-      const updateTag = db.prepare(
-        "UPDATE tags SET media_ids = ? WHERE id = ?",
-      );
-      for (const tag of allTags) {
-        const mediaIds = JSON.parse(tag.media_ids || "[]");
-        const filtered = mediaIds.filter((mid) => !fileIds.has(Number(mid)));
-        if (filtered.length !== mediaIds.length) {
-          updateTag.run(JSON.stringify(filtered), tag.id);
+        // Clean up tags
+        const allTags = db.prepare("SELECT id, media_ids FROM tags").all();
+        const updateTag = db.prepare(
+          "UPDATE tags SET media_ids = ? WHERE id = ?",
+        );
+        for (const tag of allTags) {
+          const mediaIds = JSON.parse(tag.media_ids || "[]");
+          const filtered = mediaIds.filter((mid) => !fileIds.has(Number(mid)));
+          if (filtered.length !== mediaIds.length) {
+            updateTag.run(JSON.stringify(filtered), tag.id);
+          }
         }
-      }
 
-      // Clean up memories
-      const allMemories = db
-        .prepare("SELECT id, media_ids FROM memories")
-        .all();
-      const updateMemory = db.prepare(
-        "UPDATE memories SET media_ids = ? WHERE id = ?",
-      );
-      for (const memory of allMemories) {
-        const mediaIds = JSON.parse(memory.media_ids || "[]");
-        const filtered = mediaIds.filter((mid) => !fileIds.has(Number(mid)));
-        if (filtered.length !== mediaIds.length) {
-          updateMemory.run(JSON.stringify(filtered), memory.id);
+        // Clean up memories
+        const allMemories = db
+          .prepare("SELECT id, media_ids FROM memories")
+          .all();
+        const updateMemory = db.prepare(
+          "UPDATE memories SET media_ids = ? WHERE id = ?",
+        );
+        for (const memory of allMemories) {
+          const mediaIds = JSON.parse(memory.media_ids || "[]");
+          const filtered = mediaIds.filter((mid) => !fileIds.has(Number(mid)));
+          if (filtered.length !== mediaIds.length) {
+            updateMemory.run(JSON.stringify(filtered), memory.id);
+          }
         }
-      }
-    })();
+      })();
 
-    invalidateProgressSnapshots();
-    return { success: true };
+      for (const { id } of files) removeCachedThumbnails(id);
+      invalidateProgressSnapshots();
+      return { success: true };
+    });
   } catch (err) {
     console.error("Error removing folder data:", err);
     return { success: false, error: err.message };
@@ -3176,113 +2823,81 @@ ipcMain.handle("remove-folder-data", async (event, folderPath) => {
 ipcMain.handle("remove-item-from-index", async (event, ids) => {
   try {
     initDatabase();
+    return await startThumbnailService().write(() => {
 
-    // Accept a single id or an array of ids
-    const idList = Array.isArray(ids) ? ids : [ids];
+      // Accept a single id or an array of ids
+      const idList = Array.isArray(ids) ? ids : [ids];
 
-    if (!idList.length || idList.some((id) => !id)) {
-      throw new Error("No valid ID(s) provided");
-    }
-
-    const idSet = new Set(idList.map(Number));
-    const removedIdSet = new Set();
-
-    db.transaction(() => {
-      for (const id of idSet) {
-        // 1. Record path in removed_files before deleting
-        const removed = db
-          .prepare("SELECT path, folder_path FROM files WHERE id = ?")
-          .get(id);
-        if (removed?.path) {
-          db.prepare(
-            "INSERT OR IGNORE INTO removed_files (path, folder_path) VALUES (?, ?)",
-          ).run(removed.path, removed.folder_path);
-        }
-
-        if (db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'ocr_index'").get()) {
-          db.prepare("DELETE FROM ocr_index WHERE file_id = ?").run(id);
-        }
-        removeFacialRecognitionDataForFiles([id]);
-
-        // 2. Remove item from DB
-        const result = db.prepare("DELETE FROM files WHERE id = ?").run(id);
-        if (result.changes > 0) removedIdSet.add(id);
+      if (!idList.length || idList.some((id) => !id)) {
+        throw new Error("No valid ID(s) provided");
       }
 
-      // 3. Remove id(s) from all tags' media_ids
-      const allTags = db.prepare("SELECT id, media_ids FROM tags").all();
-      const updateTag = db.prepare(
-        "UPDATE tags SET media_ids = ? WHERE id = ?",
-      );
-      for (const tag of allTags) {
-        const mediaIds = JSON.parse(tag.media_ids || "[]");
-        const filtered = mediaIds.filter((mid) => !idSet.has(Number(mid)));
-        if (filtered.length !== mediaIds.length) {
-          updateTag.run(JSON.stringify(filtered), tag.id);
+      const idSet = new Set(idList.map(Number));
+      const removedIdSet = new Set();
+
+      db.transaction(() => {
+        for (const id of idSet) {
+          // 1. Record path in removed_files before deleting
+          const removed = db
+            .prepare("SELECT path, folder_path FROM files WHERE id = ?")
+            .get(id);
+          if (removed?.path) {
+            db.prepare(
+              "INSERT OR IGNORE INTO removed_files (path, folder_path) VALUES (?, ?)",
+            ).run(removed.path, removed.folder_path);
+          }
+
+          if (db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'ocr_index'").get()) {
+            db.prepare("DELETE FROM ocr_index WHERE file_id = ?").run(id);
+          }
+          removeFacialRecognitionDataForFiles([id]);
+
+          // 2. Remove item from DB
+          const result = db.prepare("DELETE FROM files WHERE id = ?").run(id);
+          if (result.changes > 0) removedIdSet.add(id);
         }
+
+        // 3. Remove id(s) from all tags' media_ids
+        const allTags = db.prepare("SELECT id, media_ids FROM tags").all();
+        const updateTag = db.prepare(
+          "UPDATE tags SET media_ids = ? WHERE id = ?",
+        );
+        for (const tag of allTags) {
+          const mediaIds = JSON.parse(tag.media_ids || "[]");
+          const filtered = mediaIds.filter((mid) => !idSet.has(Number(mid)));
+          if (filtered.length !== mediaIds.length) {
+            updateTag.run(JSON.stringify(filtered), tag.id);
+          }
+        }
+
+        // 4. Remove id(s) from all memories' media_ids
+        const allMemories = db
+          .prepare("SELECT id, media_ids FROM memories")
+          .all();
+        const updateMemory = db.prepare(
+          "UPDATE memories SET media_ids = ? WHERE id = ?",
+        );
+        for (const memory of allMemories) {
+          const mediaIds = JSON.parse(memory.media_ids || "[]");
+          const filtered = mediaIds.filter((mid) => !idSet.has(Number(mid)));
+          if (filtered.length !== mediaIds.length) {
+            updateMemory.run(JSON.stringify(filtered), memory.id);
+          }
+        }
+      })();
+
+      // 5. Remove thumbnails from disk (outside transaction — non-critical)
+      for (const id of removedIdSet) {
+        removeCachedThumbnails(id);
       }
 
-      // 4. Remove id(s) from all memories' media_ids
-      const allMemories = db
-        .prepare("SELECT id, media_ids FROM memories")
-        .all();
-      const updateMemory = db.prepare(
-        "UPDATE memories SET media_ids = ? WHERE id = ?",
-      );
-      for (const memory of allMemories) {
-        const mediaIds = JSON.parse(memory.media_ids || "[]");
-        const filtered = mediaIds.filter((mid) => !idSet.has(Number(mid)));
-        if (filtered.length !== mediaIds.length) {
-          updateMemory.run(JSON.stringify(filtered), memory.id);
-        }
-      }
-    })();
+      if (removedIdSet.size > 0) invalidateProgressSnapshots();
+      event.sender.send("item-removed", { ids: [...removedIdSet] });
 
-    // 5. Remove thumbnails from disk (outside transaction — non-critical)
-    for (const id of removedIdSet) {
-      const thumbnailPath = path.join(dataDir, "thumbnails", `${id}_thumb.jpg`);
-      if (fs.existsSync(thumbnailPath)) {
-        try {
-          fs.unlinkSync(thumbnailPath);
-        } catch (err) {
-          console.warn(
-            "Failed to delete thumbnail:",
-            thumbnailPath,
-            err.message,
-          );
-        }
-      }
-    }
-
-    if (removedIdSet.size > 0) invalidateProgressSnapshots();
-    event.sender.send("item-removed", { ids: [...removedIdSet] });
-
-    return { success: true };
+      return { success: true };
+    });
   } catch (err) {
     console.error("Error removing item(s) from index:", err);
-    return { success: false, error: err.message };
-  }
-});
-
-ipcMain.handle("apply-heic-thumbnails", async (event, heicFiles) => {
-  try {
-    const thumbnailsDir = path.join(dataDir, "thumbnails"); // folder where user will copy thumbnails
-    const stmt = db.prepare("UPDATE files SET thumbnail_path = ? WHERE id = ?");
-    for (const file of heicFiles) {
-      // Construct the expected thumbnail filename
-      const thumbnailFileName = `${file.id}_thumb.jpg`;
-      const thumbnailFullPath = path.join(thumbnailsDir, thumbnailFileName);
-
-      // Only update DB if the thumbnail exists
-      if (!fs.existsSync(thumbnailFullPath)) continue;
-
-      // Update database
-      stmt.run(thumbnailFullPath, file.id);
-    }
-
-    return { success: true, message: "Database updated with thumbnail paths." };
-  } catch (err) {
-    console.error("Error updating thumbnail paths:", err);
     return { success: false, error: err.message };
   }
 });
@@ -3428,11 +3043,10 @@ ipcMain.handle("get-indexed-files-count", async () => {
   }
 });
 
-// Thumbnail generation placeholder
+// Compatibility entry point: all repairs use the durable service queue.
 ipcMain.handle("generate-thumbnails", async () => {
   try {
-    initDatabase();
-    return { success: true, message: "Thumbnail generation started" };
+    return startThumbnailService().requestRepair();
   } catch (err) {
     console.error(err);
     return { success: false, error: err.message };
@@ -4679,44 +4293,7 @@ function parseFilenameDateTime(filePath) {
 
 ipcMain.handle("cleanup-thumbnails", async () => {
   try {
-    initDatabase();
-
-    const thumbnailsDir = path.join(dataDir, "thumbnails");
-    if (!fs.existsSync(thumbnailsDir)) {
-      return {
-        success: true,
-        message: "No thumbnails folder found.",
-        removed: 0,
-      };
-    }
-
-    // Build a Set of all valid thumbnail filenames from the DB
-    const rows = db.prepare("SELECT id FROM files").all();
-    const validFilenames = new Set(rows.map((r) => `${r.id}_thumb.jpg`));
-
-    // Read all files in the thumbnails directory
-    const files = fs.readdirSync(thumbnailsDir);
-    let removed = 0;
-
-    for (const file of files) {
-      if (!validFilenames.has(file)) {
-        try {
-          fs.unlinkSync(path.join(thumbnailsDir, file));
-          removed++;
-        } catch (err) {
-          console.warn(
-            `Failed to delete orphan thumbnail: ${file}`,
-            err.message,
-          );
-        }
-      }
-    }
-
-    return {
-      success: true,
-      message: `Removed ${removed} thumbnail(s).`,
-      removed,
-    };
+    return await startThumbnailService().cleanup();
   } catch (err) {
     console.error("cleanup-thumbnails error:", err);
     return { success: false, error: err.message };
@@ -7002,11 +6579,18 @@ ipcMain.handle("maximize-app", (event) => {
   }
 });
 
-// Properly shut down exiftool on exit
-app.on("before-quit", async () => {
-  await exiftool.end();
+// Electron does not await asynchronous before-quit listeners.
+let shutdownStarted = false;
+let shutdownComplete = false;
+app.on("before-quit", async (event) => {
+  if (shutdownComplete) return;
+  event.preventDefault();
+  if (shutdownStarted) return;
+  shutdownStarted = true;
   embeddingService?.stop();
   locationService?.stop();
   ocrService?.stop();
   facialRecognitionService?.stop();
+  try { await Promise.all([thumbnailService?.stop(), exiftool.end()]); }
+  finally { shutdownComplete = true; app.quit(); }
 });

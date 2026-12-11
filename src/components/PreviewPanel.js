@@ -1,4 +1,5 @@
 import React, { useState, useRef, useEffect, useCallback, useMemo } from "react";
+import { useThumbnailSource } from "../thumbnailUpdates";
 import { FontAwesomeIcon } from "@fortawesome/react-fontawesome";
 import {
   faPlay,
@@ -290,9 +291,7 @@ export default function PreviewPanel({
   const fileUrl = item
     ? `http://localhost:54055/files/${encodeURIComponent(item.path)}`
     : null;
-  const thumbnailUrl = item?.thumbnail_path
-    ? `orbit://thumbs/${item.id}_thumb.jpg`
-    : null;
+  const thumbnailUrl = useThumbnailSource(item);
   const showThumbnailWhileLoading =
     currentSettings?.showThumbnailWhileFullImageLoads ?? false;
   const useUnavailableThumbnail =

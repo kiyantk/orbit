@@ -302,6 +302,95 @@ test("worker exits release the wait and restarts stay deferred until the scan fi
   assert.deepEqual(f.errors, []);
 });
 
+test("thumbnail write batches drain all four real SQLite writers without reporting a file scan", { timeout: 5000 }, async t => {
+  const f = fixture(t);
+  const { ThumbnailService } = require('../thumbnail-service');
+  const { ensureThumbnailSchema } = require('../thumbnail-schema');
+  f.db.exec('ALTER TABLE files ADD COLUMN size INTEGER; ALTER TABLE files ADD COLUMN modified INTEGER;');
+  ensureThumbnailSchema(f.db);
+  const service = new ThumbnailService({ db: f.db, dataDir: path.dirname(f.db.name),
+    coordinator: f.coordinator, dbWriteLimit: require('p-limit')(1), autoSchedule: false });
+  t.after(() => service.stop());
+  await f.start();
+  for (const worker of f.workers) worker.clock.run();
+  await tick();
+  let entered = false;
+  const writing = service.write(() => {
+    entered = true;
+    assert.equal(f.coordinator.active, false);
+    assert.ok(f.services.every(item => item._suspended));
+    assert.ok(f.services.every(item => !item.getStatus().suspended));
+    f.db.exec('BEGIN IMMEDIATE');
+    try {
+      f.db.prepare("INSERT INTO thumbnail_settings VALUES ('test', 'written')").run();
+      for (const worker of f.workers) worker.clock.run();
+    } finally { f.db.exec('COMMIT'); }
+  });
+  await tick();
+  assert.equal(entered, false);
+  for (const worker of f.workers.filter(item => item.children.length)) {
+    assert.equal(entered, false);
+    worker.finishImage(); await tick();
+  }
+  await writing;
+  await tick();
+  assert.equal(entered, true);
+  assert.ok(f.services.every(item => !item._suspended));
+  assert.deepEqual(f.errors, []);
+});
+
+test("overlapping thumbnail ownership and scans retain drains, late registrations, restarts and user pauses", { timeout: 5000 }, async t => {
+  const f = fixture(t);
+  f.services[2].setInitialPaused(true);
+  await f.start();
+  const thumbGate = deferred();
+  const firstScanGate = deferred();
+  const secondScanGate = deferred();
+  const thumb = f.coordinator.withWriterBarrier(() => thumbGate.promise);
+  await tick();
+  assert.equal(f.coordinator.active, false);
+  assert.ok(f.services.every(item => !item.getStatus().suspended));
+  const scan1 = f.coordinator.run(() => firstScanGate.promise);
+  const scan2 = f.coordinator.run(() => secondScanGate.promise);
+  await tick();
+  const late = f.makeService('ocr');
+  late.start();
+  f.workers[2].crash();
+  f.serviceClock.run();
+  assert.ok(f.services.every(item => item.getStatus().suspended));
+  firstScanGate.resolve(); await scan1;
+  secondScanGate.resolve(); await scan2;
+  assert.equal(f.coordinator.active, false);
+  assert.ok(f.services.every(item => item._suspended));
+  assert.ok(!late._worker);
+  thumbGate.resolve(); await thumb; await tick();
+  assert.ok(f.services.every(item => !item._suspended));
+  assert.equal(f.services[2].getStatus().paused, true);
+  assert.ok(late._worker);
+  assert.deepEqual(f.errors, []);
+});
+
+test("failed thumbnail batches release ownership and late drain acknowledgements are awaited", { timeout: 5000 }, async t => {
+  const f = fixture(t);
+  const firstDrain = deferred();
+  const lateDrain = deferred();
+  const stub = drain => ({ suspendIndexing: () => drain.promise, resumeIndexing() {} });
+  f.coordinator.register(stub(firstDrain));
+  let entered = false;
+  const writing = f.coordinator.withWriterBarrier(() => {
+    entered = true;
+    throw new Error('thumbnail write failed');
+  });
+  f.coordinator.register(stub(lateDrain));
+  firstDrain.resolve(); await tick();
+  assert.equal(entered, false);
+  lateDrain.resolve();
+  await assert.rejects(writing, /thumbnail write failed/);
+  assert.equal(f.coordinator.active, false);
+  assert.ok(f.services.every(item => !item._suspended));
+  assert.deepEqual(f.errors, []);
+});
+
 function addPerson(f, { fileId = 1, axis = 0, personId: existingPersonId } = {}) {
   const embedding = new Float32Array(512);
   embedding[axis] = 1;

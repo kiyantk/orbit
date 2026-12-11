@@ -13,6 +13,8 @@ import Popup from "./Popup";
 import { SnackbarProvider, enqueueSnackbar } from "notistack";
 import TimelineOverlay from "./TimelineOverlay";
 import OverviewMosaic from "./OverviewMosaic";
+import ThumbnailImage from "./ThumbnailImage";
+import { subscribeThumbnailBatches } from "../thumbnailUpdates";
 
 // ─── Constants ───────────────────────────────────────────────────────────────
 const BASE_COLUMN_WIDTH = 130;
@@ -217,7 +219,7 @@ const AddToPersonFaceOption = ({ face, selected, disabled, onToggle }) => {
     >
       {avatarUrl
         ? <img src={avatarUrl} alt="" draggable={false} />
-        : <img src={`orbit://thumbs/${face.fileId}_thumb.jpg`} alt="" draggable={false} />}
+        : <ThumbnailImage file={face.fileId} alt="" draggable={false} />}
       <span>{selected ? "Selected" : "Not selected"}</span>
       {face.suggested && <em>Suggested</em>}
     </button>
@@ -410,9 +412,6 @@ const Cell = React.memo(
     }
 
     const folderAvailable = folderStatuses[item.folder_path] ?? true;
-    const thumbSrc = item.thumbnail_path
-      ? `orbit://thumbs/${item.id}_thumb.jpg`
-      : null;
     const useUnavailableThumbnail =
       currentSettings?.unavailableBehaviour === "thumbnail";
     const isNoGutterNoText = noGutters && currentSettings?.itemText === "none";
@@ -471,24 +470,17 @@ const Cell = React.memo(
             borderRadius: noGutters ? 0 : 6,
           }}
         >
-          {thumbSrc ? (
-            <img
+            <ThumbnailImage
+              file={item}
+              fallback={<div className="thumb-no-image">No preview</div>}
               alt={item.filename}
-              src={thumbSrc}
               className="thumb-img"
               style={{
                 objectFit: noGutters ? "cover" : "contain",
                 borderRadius: noGutters ? 0 : 6,
               }}
-              onError={(e) => {
-                e.currentTarget.onerror = null;
-                e.currentTarget.src = "";
-              }}
               draggable={false}
             />
-          ) : (
-            <div className="thumb-no-image">No preview</div>
-          )}
 
           {item.file_type === "video" && scale > 0.6 && (
             <div className="thumb-video-indicator">
@@ -588,6 +580,17 @@ const ExplorerView = ({
 
   const itemsRef = useRef([]);
   const idToIndex = useRef(new Map());
+  useEffect(() => subscribeThumbnailBatches(files => {
+    let changed = false;
+    for (const file of files) {
+      const index = idToIndex.current.get(file.id);
+      if (index == null || !itemsRef.current[index]) continue;
+      itemsRef.current[index] = { ...itemsRef.current[index], thumbnail_path: file.thumbnail_path,
+        thumbnail_revision: file.revision };
+      changed = true;
+    }
+    if (changed) forceUpdate(value => value + 1);
+  }), []);
   const loadingPages = useRef(new Set());
   const gridRef = useRef(null);
   const nodeRef = useRef(null);
