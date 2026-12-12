@@ -23,6 +23,14 @@ const GUTTER = 10;
 const PAGE_SIZE = 200;
 const DRAG_THRESHOLD = 6;
 
+// Let the first page paint and start its thumbnail requests before auxiliary IPC.
+function scheduleAfterPaint(callback) {
+  let frame = requestAnimationFrame(() => {
+    frame = requestAnimationFrame(callback);
+  });
+  return () => cancelAnimationFrame(frame);
+}
+
 const METADATA_REFRESH_FIELD_OPTIONS = [
   { id: "fileDates", label: "File dates (Created At and Modified At)" },
   { id: "takenDate", label: "Taken At" },
@@ -539,6 +547,7 @@ const ExplorerView = ({
   onActivePersonChange,
 }) => {
   const [totalCount, setTotalCount] = useState(null);
+  const [initialPage, setInitialPage] = useState(null);
   const [containerWidth, setContainerWidth] = useState(1200);
   const [scale, setScale] = useState(Number(explorerScale) || 1);
   const [selectedItem, setSelectedItem] = useState(null);
@@ -564,7 +573,6 @@ const ExplorerView = ({
   const [monthData, setMonthData] = useState(null);
   const [actualScrollHeight, setActualScrollHeight] = useState(0);
   const overviewIndexRef = useRef([]);
-  const overviewRequestId = useRef(0);
   const scrollAnchorRef = useRef({ itemIndex: 0, offsetWithinRow: 0 });
   const visualScaleRef = useRef(scale);
   const scaleDebounceTimer = useRef(null);
@@ -598,7 +606,6 @@ const ExplorerView = ({
   const isRestoringScrollRef = useRef(false);
   const prefetchTimer = useRef(null);
   const loadMoreTimeout = useRef(null);
-  const timelineRequestId = useRef(0);
   const selectedItemRef = useRef(null);
   const onSelectRef = useRef(null);
   const itemDeletedRef = useRef(null);
@@ -639,6 +646,21 @@ const ExplorerView = ({
   const gridHeight = Math.max(400, window.innerHeight - 71);
   const totalHeight = rowCount * rowHeight;
   const isOverviewMode = scale < 0.4;
+  const initialPageReady =
+    initialPage?.generation === fetchGeneration.current &&
+    initialPage?.filters === filters &&
+    initialPage?.settings === currentSettings;
+  const canShowDateScroll =
+    scale >= 0.4 &&
+    (!filters ||
+      !filters.sortBy ||
+      (filters &&
+        filters.sortBy &&
+        (filters.sortBy === "media_id" ||
+          filters.sortBy === "create_date_local" ||
+          filters.sortBy === "created"))) &&
+    (!filters || filters.searchBy !== "smart") &&
+    (!filters || !filters._smartSearch);
 
   // Cell size including gutter (what react-window uses as stride)
   const cellStride = columnWidth + gutterSize;
@@ -689,30 +711,23 @@ const fetchPageForIndex = useCallback(
       });
       // Discard if a newer filter set has since been applied
       if (generation !== fetchGeneration.current) return;
-      if (res?.success) addItems(res.rows, offset);
+      if (res?.success) {
+        addItems(res.rows, offset);
+        if (isFirst) {
+          const count = Number(res.totalCount) || 0;
+          setTotalCount(count);
+          filteredCountUpdated(count || null);
+          setInitialPage({ generation, filters, settings: currentSettings });
+        }
+      }
     } catch (err) {
       console.error("fetchPage error", err);
     } finally {
-      loadingPages.current.delete(pageIndex);
+      if (generation === fetchGeneration.current) loadingPages.current.delete(pageIndex);
     }
   },
-  [filters, currentSettings, addItems],
+  [filters, currentSettings, addItems, filteredCountUpdated],
 );
-
-const fetchTotalCount = useCallback(async (generation) => {
-  try {
-    const count = await window.electron.ipcRenderer.invoke(
-      "get-filtered-files-count",
-      { filters, settings: currentSettings || {} },
-    );
-    if (generation !== fetchGeneration.current) return;
-    const n = Number(count) || 0;
-    setTotalCount(n);
-    filteredCountUpdated(n || null);
-  } catch (err) {
-    console.error("fetchTotalCount error", err);
-  }
-}, [filters, currentSettings, filteredCountUpdated]);
 
   const refreshExplorerForPeopleAction = useCallback(() => {
     const generation = ++fetchGeneration.current;
@@ -720,9 +735,9 @@ const fetchTotalCount = useCallback(async (generation) => {
     idToIndex.current = new Map();
     loadingPages.current.clear();
     setTotalCount(null);
-    fetchTotalCount(generation);
+    setInitialPage(null);
     fetchPageForIndex(0, true, generation);
-  }, [fetchPageForIndex, fetchTotalCount]);
+  }, [fetchPageForIndex]);
 
   const removePersonItemFromGrid = useCallback((itemId) => {
     const index = idToIndex.current.get(itemId);
@@ -1565,11 +1580,6 @@ const fetchTotalCount = useCallback(async (generation) => {
 
   // Settings init
   useEffect(() => {
-    window.electron.ipcRenderer
-      .invoke("get-indexed-files-count")
-      .then((count) => {
-        setTotalCount(Number(count || 0));
-      });
     if (currentSettings) setNoGutters(currentSettings.noGutters);
   }, [currentSettings]);
 
@@ -1625,11 +1635,16 @@ useEffect(() => {
   idToIndex.current = new Map();
   loadingPages.current.clear();
   setTotalCount(null);
+  setInitialPage(null);
+  overviewIndexRef.current = [];
 
-  fetchTotalCount(generation);
   const t = setTimeout(() => fetchPageForIndex(0, true, generation), 0);
-  return () => clearTimeout(t);
-}, [filters, fetchPageForIndex, fetchTotalCount]);
+  return () => {
+    clearTimeout(t);
+    clearTimeout(loadMoreTimeout.current);
+    fetchGeneration.current += 1;
+  };
+}, [filters, fetchPageForIndex]);
 
   // A selection belongs to the current result set. Keeping it after a filter
   // change could remove records that are no longer represented by totalCount.
@@ -1651,28 +1666,32 @@ useEffect(() => {
   }, [scrollPosition]);
 
   useEffect(() => {
-    const requestId = ++timelineRequestId.current;
-    if (!currentSettings?.explorerDateScroll) {
-      setMonthData(null);
-      return;
-    }
-
     setMonthData(null);
-    window.electron.ipcRenderer
-      .invoke("fetch-timeline-months", {
-        filters: filters || {},
-        sortOrder: filters?.sortOrder ?? "desc",
-        settings: currentSettings || {},
-      })
-      .then((data) => {
-        if (timelineRequestId.current === requestId) setMonthData(data || []);
-      });
-  }, [
-    filters,
-    currentSettings?.explorerDateScroll,
-    currentSettings?.hideScreenshotsAndScreenRecordings,
-    currentSettings?.hiddenFolders,
-  ]);
+    if (
+      !initialPageReady || !totalCount ||
+      !currentSettings?.explorerDateScroll || !canShowDateScroll
+    ) return;
+
+    let cancelled = false;
+    const cancel = scheduleAfterPaint(() => {
+      window.electron.ipcRenderer
+        .invoke("fetch-timeline-months", {
+          filters: filters || {},
+          sortOrder: filters?.sortOrder ?? "desc",
+          settings: currentSettings || {},
+        })
+        .then((data) => {
+          if (!cancelled) setMonthData(data || []);
+        })
+        .catch((error) => {
+          if (!cancelled) console.error("fetch-timeline-months error", error);
+        });
+    });
+    return () => {
+      cancelled = true;
+      cancel();
+    };
+  }, [initialPage, initialPageReady, totalCount, canShowDateScroll, filters, currentSettings]);
 
   useEffect(() => {
     const update = () => {
@@ -1757,20 +1776,28 @@ useEffect(() => {
   );
 
   useEffect(() => {
-    const requestId = ++overviewRequestId.current;
+    if (!isOverviewMode || !initialPageReady || !totalCount) return;
 
-    (async () => {
-      const res = await window.electron.ipcRenderer.invoke(
-        "fetch-file-overview",
-        { filters: filters || {}, settings: currentSettings || {} },
-      );
-
-      if (requestId !== overviewRequestId.current) return;
-
-      overviewIndexRef.current = res?.rows || [];
-      forceUpdate((x) => x + 1); // IMPORTANT: ref change won't re-render
-    })();
-  }, [totalCount, filters, currentSettings]);
+    let cancelled = false;
+    const cancel = scheduleAfterPaint(() => {
+      window.electron.ipcRenderer
+        .invoke("fetch-file-overview", {
+          filters: filters || {}, settings: currentSettings || {},
+        })
+        .then((res) => {
+          if (cancelled) return;
+          overviewIndexRef.current = res?.rows || [];
+          forceUpdate((x) => x + 1);
+        })
+        .catch((error) => {
+          if (!cancelled) console.error("fetch-file-overview error", error);
+        });
+    });
+    return () => {
+      cancelled = true;
+      cancel();
+    };
+  }, [isOverviewMode, initialPage, initialPageReady, totalCount, filters, currentSettings]);
 
   // IPC: item removed
   useEffect(() => {
@@ -2072,18 +2099,6 @@ useEffect(() => {
   const isMetadataRefreshMode =
     explorerMode?.enabled && explorerMode.type === "metadata";
   const isRemoveMode = explorerMode?.enabled && explorerMode.type === "remove";
-  const canShowDateScroll =
-    scale >= 0.4 &&
-    (!filters ||
-      !filters.sortBy ||
-      (filters &&
-        filters.sortBy &&
-        (filters.sortBy === "media_id" ||
-          filters.sortBy === "create_date_local" ||
-          filters.sortBy === "created"))) &&
-    (!filters || filters.searchBy !== "smart") &&
-    (!filters || !filters._smartSearch);
-
   return (
     <div
       className="explorer-view"
