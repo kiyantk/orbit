@@ -39,10 +39,7 @@ class OcrService extends BackgroundIndexer {
   }
 
   stop() {
-    this._stopped = true;
-    this._worker?.postMessage({ type: "stop" });
-    setTimeout(() => this._worker?.terminate().catch(() => {}), 2_000);
-    this._worker = null;
+    return this.stopWorker();
   }
 
   getStatus() {
@@ -60,7 +57,8 @@ class OcrService extends BackgroundIndexer {
   }
 
   _spawnWorker() {
-    this._worker = new Worker(path.join(__dirname, "ocr-worker.js"));
+    this._worker = new Worker(path.join(__dirname, "ocr-worker.js"), this.workerOptions());
+    this.trackDatabaseWorker(this._worker);
     this._worker.on("message", (message) => this._handleMessage(message));
     this._worker.on("error", (error) => console.error("[OcrService] worker error:", error));
     this._worker.on("exit", (code) => {
@@ -68,7 +66,7 @@ class OcrService extends BackgroundIndexer {
       console.warn(`[OcrService] worker exited (code=${code}), restarting…`);
       this._worker = null;
       this._modelReady = false;
-      setTimeout(() => !this._stopped && this.start(), WORKER_RESTART_DELAY);
+      this._restartTimer = setTimeout(() => !this._stopped && this.start(), WORKER_RESTART_DELAY);
     });
     this._worker.postMessage({ type: "start", dbPath: this._dbPath, modelDirectory: this._modelDirectory });
     if (this._paused) this._worker.postMessage({ type: "pause" });

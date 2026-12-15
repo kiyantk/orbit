@@ -123,10 +123,11 @@ test('the actual indexing batch atomically inserts jobs, skips decoding and pres
   f.db.exec(source.match(/CREATE TABLE IF NOT EXISTS files \([\s\S]*?\n    \)/)[0]);
   ensureThumbnailSchema(f.db);
   const indexing = source.slice(source.indexOf('async function indexFilesRecursively('));
-  const insert = f.db.prepare(indexing.match(/const insertStmt = db.prepare\(`([\s\S]*?)`\)/)[1]);
-  const batchCode = source.slice(source.indexOf('async function insertBatch('), source.indexOf('ipcMain.handle("check-folders"'));
+  const insert = f.db.prepare(indexing.match(/const insertStmt = [^\n]*db.prepare\(`([\s\S]*?)`\)/)[1]);
+  const batchCode = source.slice(source.indexOf('async function insertBatch('), source.indexOf('databaseIpc.handle("check-folders"'));
   const batch = vm.runInNewContext(batchCode + '\ninsertBatch', {
     db: f.db, dbWriteLimit: f.dbWriteLimit, startThumbnailService: () => f.service,
+    databaseMaintenance: new (require('../database-maintenance').DatabaseMaintenance)(),
     thumbnailService: f.service, ensureThumbnailJob: (db, file) => {
       if (file.path.endsWith('rollback.jpg')) throw new Error('simulated queue insertion failure');
       ensureThumbnailJob(db, file);

@@ -1,4 +1,5 @@
 # ThumbnailService implementation plan
+## 11 December 2026
 
 Status: steps A-D implemented. ThumbnailService owns automatic image/video/RAW/HEIC generation; file indexing commits durable jobs without waiting for decoding. Settings, live readiness updates and tool retirement are complete. Automated tests, the production renderer build, Windows ASAR/application smoke tests and NSIS installer creation passed. Remaining manual verification gaps are recorded below.
 

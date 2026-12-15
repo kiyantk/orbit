@@ -1,3 +1,4 @@
+const { openWorkerDatabase, closeWorkerResources } = require("./worker-database");
 /**
  * Background queue and SQLite writer for the PaddleOCR index. Inference runs
  * in a child process so a native ONNX failure cannot take Electron down.
@@ -202,6 +203,7 @@ function startChild(modelDirectory) {
   child.stdout?.on("data", (data) => log("info", `[ocr-child] ${data.toString().trim()}`));
   child.stderr?.on("data", (data) => log("error", `[ocr-child] ${data.toString().trim()}`));
   child.on("message", (message) => {
+    if (stopped) return;
     if (message.type === "ready") {
       modelReady = true;
       initError = null;
@@ -251,7 +253,7 @@ function startChild(modelDirectory) {
 parentPort.on("message", (message) => {
   if (message.type === "start") {
     try {
-      db = new Database(message.dbPath);
+      db = openWorkerDatabase(() => new Database(message.dbPath, { fileMustExist: true }));
       ensureSchema();
       modelDirectory = message.modelDirectory;
       startChild(message.modelDirectory);
@@ -271,7 +273,7 @@ parentPort.on("message", (message) => {
   } else if (message.type === "stop") {
     stopped = true;
     clearTimeout(loopTimer);
-    try { child?.send({ type: "stop" }); } catch {}
-    try { db?.close(); } catch {}
+    closeWorkerResources(parentPort, db, child);
+    db = null;
   }
 });

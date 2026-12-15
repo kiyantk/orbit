@@ -1,3 +1,4 @@
+const { openWorkerDatabase } = require("./worker-database");
 /**
  * Resolves GPS coordinates against the downloaded offline locality polygons in places.db.
  * It runs in a Worker thread so SQLite lookup and index writes never block the
@@ -324,7 +325,7 @@ parentPort.on("message", (msg) => {
       geocodingMode = normalizeLocationSelectionMode(msg.selectionMode);
 
       try {
-        db = new Database(msg.dbPath);
+        db = openWorkerDatabase(() => new Database(msg.dbPath, { fileMustExist: true }));
         placesDB = new OfflineGeocoder(msg.placesDbPath);
         ensureLocationSchema({ forceReindex: !!msg.forceReindex });
         prepareStatements();
@@ -369,6 +370,7 @@ parentPort.on("message", (msg) => {
       running = false;
       closeDatabases();
       log("info", "stopped");
+      parentPort.close?.();
       break;
   }
 });

@@ -23,6 +23,7 @@ import FolderList from "./FolderList";
 import ThumbnailStatus from "./ThumbnailStatus";
 import Popup from "./Popup";
 import ConfirmPopup from "./ConfirmPopup";
+import useStorageUsage from "../useStorageUsage";
 import {
   DEFAULT_PREVIEW_METADATA_FIELDS,
   PREVIEW_METADATA_FIELDS,
@@ -601,8 +602,11 @@ const SettingsView = ({
   const [showToolsPopup, setShowToolsPopup] = useState(false);
   const [showPreviewMetadataPopup, setShowPreviewMetadataPopup] =
     useState(false);
-  const [isFetchingUsage, setIsFetchingUsage] = useState(false);
-  const [storageUsage, setStorageUsage] = useState(null);
+  const {
+    data: storageUsage, busy: isFetchingUsage, loading: isLoadingUsage,
+    updatedAt: storageUpdatedAt, error: storageError, warnings: storageWarnings,
+    refresh: refreshStorageUsage,
+  } = useStorageUsage();
 
   const [showBackupPopup, setShowBackupPopup] = useState(false);
   const [backupPreview, setBackupPreview] = useState(null);
@@ -1037,16 +1041,6 @@ const SettingsView = ({
         }
       },
     });
-  };
-
-  const getUsageData = async () => {
-    setIsFetchingUsage(true);
-    try {
-      const data = await ipc("get-storage-usage");
-      if (data) setStorageUsage(data);
-    } finally {
-      setIsFetchingUsage(false);
-    }
   };
 
   const openBackupPopup = async () => {
@@ -1798,24 +1792,46 @@ const SettingsView = ({
               <SettingsRow>
                 <span>Storage usage:</span>
                 <button
-                  className="settings-normal-button"
-                  onClick={getUsageData}
+                  aria-label="Refresh storage usage"
+                  aria-describedby="storage-usage-status"
+                  className="settings-normal-button storage-usage-refresh"
+                  onClick={refreshStorageUsage}
                   disabled={isFetchingUsage}
-                  style={
-                    isFetchingUsage
-                      ? { opacity: 0.5, cursor: "not-allowed" }
-                      : {}
-                  }
                 >
-                  {isFetchingUsage ? "Loading..." : "Fetch"}
+                  {isFetchingUsage ? "Refreshing..." : "Refresh"}
                 </button>
               </SettingsRow>
+              <div id="storage-usage-status" className="storage-usage-status" role="status">
+                {isFetchingUsage && <span>{storageUsage ? "Refreshing storage usage..." : "Calculating storage usage..."}</span>}
+                {!isFetchingUsage && isLoadingUsage && <span>Checking storage usage...</span>}
+                {!isFetchingUsage && !isLoadingUsage && !storageUsage && !storageError && (
+                  <span>Storage usage will be calculated shortly.</span>
+                )}
+                {storageUpdatedAt !== null && (
+                  <span>Last updated: <time dateTime={new Date(storageUpdatedAt).toISOString()}>
+                    {new Date(storageUpdatedAt).toLocaleString()}
+                  </time></span>
+                )}
+              </div>
+              {storageError && (
+                <div className="storage-usage-error" role="alert">
+                  Could not refresh storage usage: {storageError} Use Refresh to try again.
+                </div>
+              )}
+              {storageWarnings.length > 0 && (
+                <p className="storage-usage-warning">
+                  Some database size details are unavailable. Storage totals are still shown.
+                </p>
+              )}
 
               {storageUsage &&
                 (() => {
                   const {
                     appStorageUsed,
                     dbSize,
+                    dbFileSize,
+                    walSize = 0,
+                    shmSize = 0,
                     thumbSize,
                     resourcesSize = 0,
                     tables = {},
@@ -1878,7 +1894,7 @@ const SettingsView = ({
 
                   // The full distribution bar excludes App Total, which is the
                   // parent total rather than an additive segment.
-                  const segments = [...databaseSegments, ...storageSegments];
+                  const segments = [...databaseSegments, ...storageSegments.filter(segment => segment.label !== "Database")];
                   const total = dbSize + thumbSize + resourcesSize || 1;
                   const databaseTotal = dbSize || 1;
 
@@ -1972,10 +1988,17 @@ const SettingsView = ({
                           {/* Direct children of App Total */}
                           {renderBar(storageSegments, total)}
                           {storageItems.map(({ color, label, val }) => (
-                            <span key={label} className="storage-legend-text">
+                            <React.Fragment key={label}>
+                            <span className="storage-legend-text">
                               {dot(color)}
                               {label}: {val > 0 ? formatBytes(val) : "0 Bytes"}
                             </span>
+                            {label === "Database" && Number.isFinite(dbFileSize) && (
+                              <small className="storage-database-details" title="The journal can keep space allocated for reuse.">
+                                Main file: {formatBytes(dbFileSize)} · Journal: {formatBytes(walSize)} · Shared memory: {formatBytes(shmSize)}
+                              </small>
+                            )}
+                            </React.Fragment>
                           ))}
 
                           <div

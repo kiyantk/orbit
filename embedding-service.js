@@ -70,20 +70,13 @@ class EmbeddingService extends BackgroundIndexer {
 
   stop() {
     this._stopped = true;
-    if (this._worker) {
-      this._worker.postMessage({ type: "stop" });
-      // Give the worker a moment to clean up its child process, then terminate
-      setTimeout(() => {
-        try { this._worker?.terminate(); } catch {}
-        this._worker = null;
-      }, 2000);
-    }
     // Reject all pending text requests
     for (const [id, cb] of this._textCallbacks) {
       clearTimeout(cb.timer);
       cb.reject(new Error("EmbeddingService stopped"));
     }
     this._textCallbacks.clear();
+    return this.stopWorker();
   }
 
   // ── Status (synchronous best-effort snapshot) ───────────────────────────────
@@ -132,7 +125,8 @@ class EmbeddingService extends BackgroundIndexer {
   _spawnWorker() {
     const workerPath = path.join(__dirname, "embedding-worker.js");
 
-    this._worker = new Worker(workerPath);
+    this._worker = new Worker(workerPath, this.workerOptions());
+    this.trackDatabaseWorker(this._worker);
 
     this._worker.on("message",  (msg) => this._handleWorkerMessage(msg));
     this._worker.on("error",    (err) => console.error("[EmbeddingService] worker error:", err));
@@ -149,7 +143,7 @@ class EmbeddingService extends BackgroundIndexer {
       }
       this._textCallbacks.clear();
 
-      setTimeout(() => {
+      this._restartTimer = setTimeout(() => {
         if (!this._stopped) this.start();
       }, WORKER_RESTART_DELAY);
     });

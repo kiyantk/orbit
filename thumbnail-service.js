@@ -12,12 +12,13 @@ const busy = error => /^SQLITE_(BUSY|LOCKED)/.test(error.code || '');
 const tokenPattern = /^[a-f0-9-]{32,36}$/i;
 
 class ThumbnailService {
-  constructor({ db, dataDir, coordinator, dbWriteLimit, ffmpegPath, pool,
+  constructor({ db, dataDir, coordinator, dbWriteLimit, ffmpegPath, pool, maintenance,
     onStatus = () => {}, onReady = () => {}, batchSize = 8, pageSize = 64,
     autoSchedule = true, now = Date.now, retryDelays = [25, 100, 250] }) {
     this.db = db;
     this.coordinator = coordinator;
     this.dbWriteLimit = dbWriteLimit;
+    this.admit = task => maintenance ? maintenance.run(task) : Promise.resolve().then(task);
     this.cacheDir = path.resolve(dataDir, 'thumbnails');
     this.stagingDir = path.resolve(dataDir, 'thumbnail-staging');
     this.pool = pool || new ThumbnailWorkerPool({ ffmpegPath });
@@ -61,10 +62,10 @@ class ThumbnailService {
   async write(task, beforeWrite) {
     for (let attempt = 0; ; attempt++) {
       try {
-        return await this.coordinator.withWriterBarrier(async () => {
+        return await this.admit(() => this.coordinator.withWriterBarrier(async () => {
           const prepared = await beforeWrite?.();
           return this.dbWriteLimit(() => task(prepared));
-        });
+        }));
       } catch (error) {
         if (!busy(error) || attempt >= this.retryDelays.length) throw error;
         await sleep(this.retryDelays[attempt]);
@@ -74,13 +75,12 @@ class ThumbnailService {
 
   start() {
     if (!this.startPromise) {
-      this.startPromise = this.initialize();
+      this.startPromise = this.admit(() => this.initialize());
       this.startPromise.then(() => this.wake()).catch(error => {
         this.startPromise = null;
         this.error = error.message;
-        this.onStatus(this.getStatus());
-        this.wake(5000);
-      });
+        return this.admit(() => { this.onStatus(this.getStatus()); this.wake(5000); });
+      }).catch(() => {});
     }
     return this.startPromise;
   }
@@ -124,12 +124,12 @@ class ThumbnailService {
 
   runOnce() {
     if (this.pumping) return this.pumping;
-    this.pumping = this.cycle().catch(error => {
+    this.pumping = this.admit(() => this.cycle()).catch(error => {
       this.error = `${error.code || 'thumbnail-service'}: ${error.message}`;
-    }).finally(() => {
+    }).finally(async () => {
       this.pumping = null;
       if (!this.stopped) {
-        this.onStatus(this.getStatus());
+        await this.admit(() => this.onStatus(this.getStatus()));
         // Give the other services time to work between bounded write batches.
         this.wake(this.error ? 5000 : this.backfillComplete && !this.leased.length && !this.inflight.size && !this.results.length ? 3000 : 300);
       }
@@ -494,8 +494,8 @@ class ThumbnailService {
     let cursor = 0;
     await this.write(() => this.db.prepare('UPDATE thumbnail_sources SET retry_at = 0, failures = 0').run());
     while (!this.stopped) {
-      const rows = this.db.prepare(`SELECT file_id FROM thumbnail_jobs WHERE file_id > ?
-        AND state IN ('failed', 'deferred') ORDER BY file_id LIMIT ?`).all(cursor, this.pageSize);
+      const rows = await this.admit(() => this.db.prepare(`SELECT file_id FROM thumbnail_jobs WHERE file_id > ?
+        AND state IN ('failed', 'deferred') ORDER BY file_id LIMIT ?`).all(cursor, this.pageSize));
       if (!rows.length) break;
       await this.write(() => this.db.transaction(() => {
         const update = this.db.prepare(`UPDATE thumbnail_jobs SET state = 'pending', token = lower(hex(randomblob(16))),
@@ -506,13 +506,13 @@ class ThumbnailService {
       await sleep(20);
     }
     this.wake();
-    return this.getStatus();
+    return this.admit(() => this.getStatus());
   }
 
   async requestRepair() {
     await this.write(() => this.db.prepare(`UPDATE thumbnail_backfill
       SET cursor = 0, generation = generation + 1 WHERE id = 1`).run());
-    this.syncBackfill();
+    await this.admit(() => this.syncBackfill());
     this.wake();
     return { success: true, message: 'Thumbnail verification and repairs queued.' };
   }
@@ -524,7 +524,7 @@ class ThumbnailService {
       this.db.prepare(`UPDATE thumbnail_backfill SET cursor = 0, generation = generation + 1 WHERE id = 1`).run();
     })());
     this.leased = [];
-    this.syncBackfill();
+    await this.admit(() => this.syncBackfill());
     this.wake();
   }
 

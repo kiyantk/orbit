@@ -1601,6 +1601,46 @@ select:focus {
   line-height: 1.7;
 }
 
+.storage-usage-status {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px 16px;
+  margin-top: 6px;
+  color: var(--color-text-secondary);
+  font-size: 13px;
+}
+
+.storage-usage-error,
+.storage-usage-warning {
+  margin: 8px 0;
+  font-size: 13px;
+  overflow-wrap: anywhere;
+}
+
+.storage-usage-error {
+  color: var(--color-danger);
+}
+
+.storage-usage-warning {
+  color: var(--color-warning);
+}
+
+.storage-usage-refresh:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+
+.storage-usage-refresh:focus-visible {
+  outline: 2px solid var(--color-focus-ring);
+  outline-offset: 2px;
+}
+
+.storage-database-details {
+  color: var(--color-text-secondary);
+  font-size: 12px;
+  margin-left: 20px;
+}
+
 .note-item-under-folder > div > span {
   width: 260px !important;
 }

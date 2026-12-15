@@ -1,3 +1,4 @@
+const { openWorkerDatabase, closeWorkerResources } = require("./worker-database");
 /**
  * SQLite queue and conservative People clustering for local InsightFace
  * indexing. ONNX/Sharp inference is intentionally delegated to a child
@@ -1071,6 +1072,7 @@ function startChild() {
   child.stdout?.on("data", (data) => log("info", `[face-child] ${data.toString().trim()}`));
   child.stderr?.on("data", (data) => log("error", `[face-child] ${data.toString().trim()}`));
   child.on("message", (message) => {
+    if (stopped) return;
     if (message.type === "ready") {
       modelReady = true;
       initError = null;
@@ -1298,7 +1300,7 @@ function listPeoplePage(options = {}) {
 parentPort.on("message", (message) => {
   if (message.type === "start") {
     try {
-      db = new Database(message.dbPath);
+      db = openWorkerDatabase(() => new Database(message.dbPath, { fileMustExist: true }));
       modelDirectory = message.modelDirectory;
       ensureSchema();
       loadPersonRepresentatives();
@@ -1377,7 +1379,7 @@ parentPort.on("message", (message) => {
   } else if (message.type === "stop") {
     stopped = true;
     clearTimeout(loopTimer);
-    try { child?.send({ type: "stop" }); } catch {}
-    try { db?.close(); } catch {}
+    closeWorkerResources(parentPort, db, child);
+    db = null;
   }
 });

@@ -78,14 +78,7 @@ class LocationService extends BackgroundIndexer {
   }
 
   stop() {
-    this._stopped = true;
-    if (this._worker) {
-      this._worker.postMessage({ type: "stop" });
-      setTimeout(() => {
-        try { this._worker?.terminate(); } catch {}
-        this._worker = null;
-      }, 2000);
-    }
+    return this.stopWorker();
   }
 
   // ── Status ──────────────────────────────────────────────────────────────────
@@ -110,7 +103,8 @@ class LocationService extends BackgroundIndexer {
   _spawnWorker() {
     const workerPath = path.join(__dirname, "location-worker.js");
 
-    this._worker = new Worker(workerPath);
+    this._worker = new Worker(workerPath, this.workerOptions());
+    this.trackDatabaseWorker(this._worker);
 
     this._worker.on("message",  (msg) => this._handleWorkerMessage(msg));
     this._worker.on("error",    (err) => console.error("[LocationService] worker error:", err));
@@ -119,7 +113,7 @@ class LocationService extends BackgroundIndexer {
       console.warn(`[LocationService] worker exited (code=${code}), restarting…`);
       this._worker = null;
 
-      setTimeout(() => {
+      this._restartTimer = setTimeout(() => {
         if (!this._stopped) this.start();
       }, WORKER_RESTART_DELAY);
     });

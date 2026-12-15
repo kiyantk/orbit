@@ -5,6 +5,7 @@ const {
   globalShortcut,
   shell,
   dialog,
+  powerMonitor,
 } = require("electron");
 const path = require("path");
 const fs = require("fs");
@@ -35,20 +36,44 @@ const { summarizeThumbnailError } = requireAppModule("thumbnail-engine");
 const { ThumbnailService } = requireAppModule("thumbnail-service");
 const { ensureThumbnailSchema, ensureThumbnailJob } = requireAppModule("thumbnail-schema");
 const { createVisualAssetHandler } = requireAppModule("thumbnail-protocol");
-const backgroundIndexing = new BackgroundIndexingCoordinator();
+const { BackupService } = requireAppModule("backup-service");
+const { registerBackupHandlers } = requireAppModule("backup-ipc");
+const { StorageUsageService } = requireAppModule("storage-usage-service");
+const { ProgressSnapshotService } = requireAppModule("progress-snapshot-service");
+const { registerStorageUsageHandlers } = requireAppModule("storage-usage-ipc");
+const { DatabaseMaintenance } = requireAppModule("database-maintenance");
+const { DatabaseCheckpointService } = requireAppModule("database-checkpoint-service");
+const { verifySqliteRuntime } = requireAppModule("database-policy");
+const databaseMaintenance = new DatabaseMaintenance();
+const backgroundIndexing = new BackgroundIndexingCoordinator({ maintenance: databaseMaintenance });
+// Default to database admission so a new DB-backed IPC cannot silently bypass
+// maintenance. Pure filesystem/window actions stay available during a gap.
+const databaseFreeChannels = new Set([
+  "read-file", "get-settings", "open-orbit-location", "open-data-location",
+  "open-resources-location", "open-in-default-viewer", "select-folders",
+  "minimize-app", "check-folders", "get-drive-letter-map", "save-drive-letter-map",
+  "toggle-fullscreen", "maximize-app", "resource:download",
+  // These long drivers acquire a permit for each database batch themselves.
+  "index-files", "thumbnail-retry-failed", "cleanup-thumbnails",
+]);
+const databaseIpc = {
+  handle(channel, handler) {
+    ipcMain.handle(channel, (...args) => databaseFreeChannels.has(channel)
+      ? handler(...args) : databaseMaintenance.run(() => handler(...args)));
+  },
+};
+let checkpointService = null;
+let libraryStartupMode = null;
 const {
-  LOCATION_METADATA_TABLE,
   getLocationGeocoderVersion,
   normalizeLocationSelectionMode,
 } = requireAppModule("location-schema");
 const {
   OCR_FTS_TABLE,
   OCR_INDEX_TABLE,
-  OCR_METADATA_TABLE,
 } = requireAppModule("ocr-schema");
 const {
   FACE_PIPELINE_VERSION,
-  FACE_METADATA_TABLE,
   FACE_SCAN_TABLE,
   FACE_TABLE,
   PEOPLE_TABLE,
@@ -59,12 +84,10 @@ const {
   PERSON_EXCLUSION_TABLE,
   FACE_SUGGESTION_TABLE,
   IGNORED_FACE_TABLE,
-  HIDDEN_MANUAL_PERSON_TABLE,
   MANUAL_PERSON_ITEM_TABLE,
 } = requireAppModule("facial-recognition-schema");
 const crypto = require("crypto");
 const { parse } = require("csv-parse/sync");
-const AdmZip = require("adm-zip");
 let embeddingService = null;
 let _textPipeline = null;
 let locationService  = null;
@@ -72,6 +95,17 @@ let ocrService = null;
 let facialRecognitionService = null;
 let resourceManager = null;
 let thumbnailService = null;
+let backupService = null;
+let storageUsageService = null;
+let progressSnapshotService = null;
+const serviceStartupTimers = new Set();
+function scheduleServiceStart(start, delayMs) {
+  const timer = setTimeout(() => {
+    serviceStartupTimers.delete(timer);
+    databaseMaintenance.run(start).catch(error => { if (!shutdownStarted) console.error(error); });
+  }, delayMs);
+  serviceStartupTimers.add(timer);
+}
 
 /**
  * Return a file that is bundled with the application in both development and
@@ -163,8 +197,9 @@ if (!gotLock) {
 }
 
 // On startup:
-app.whenReady().then(() => {
+app.whenReady().then(async () => {
   initPaths();
+  powerMonitor.on("resume", resumeStorageUsage);
   // Splash screen
   splash = new BrowserWindow({
     width: 400,
@@ -176,6 +211,16 @@ app.whenReady().then(() => {
     focusable: false,
   });
   splash.loadFile(getBundledFilePath("splash.html"));
+  try {
+    await startLibraryDatabase();
+  } catch (error) {
+    console.error("Unable to open the library safely:", error);
+    if (shutdownStarted) return;
+    await dialog.showMessageBox({ type: "error", title: "Orbit", message: "Orbit couldn't open the library.", detail: error.message });
+    app.quit();
+    return;
+  }
+  if (shutdownStarted) return;
   mainWindow = new BrowserWindow({
     width: 1200,
     height: 800,
@@ -202,11 +247,12 @@ app.whenReady().then(() => {
       mainWindow.show();
     }
   
-    setTimeout(startEmbeddingService, 3000);
-    setTimeout(startLocationService,  5000);
-    setTimeout(startOcrService,       7000);
-    setTimeout(startFacialRecognitionService, 9000);
-    startThumbnailService();
+    scheduleServiceStart(startEmbeddingService, 3000);
+    scheduleServiceStart(startLocationService, 5000);
+    scheduleServiceStart(startOcrService, 7000);
+    scheduleServiceStart(startFacialRecognitionService, 9000);
+    databaseMaintenance.run(startThumbnailService).catch(console.error);
+    if (!shutdownStarted) getStorageUsageService().start();
   });
 
   // mainWindow.once("ready-to-show", () => {
@@ -501,6 +547,7 @@ let dataDir;
 let configPath;
 let dbPath;
 const defaultConfig = {
+  databaseJournalMode: "wal",
   theme: "cosmic",
   welcomePopupSeen: false,
   username: null,
@@ -622,39 +669,17 @@ function getProgressSnapshot(type, locationGeocoderVersion = null) {
   const inFlight = progressSnapshotLoads.get(type);
   if (inFlight) return inFlight;
 
-  const load = new Promise((resolve) => {
-    const worker = new Worker(path.join(__dirname, "progress-snapshot-worker.js"), {
-      workerData: { dbPath, type, locationGeocoderVersion },
-    });
-    let settled = false;
-
-    const finish = (snapshot) => {
-      if (settled) return;
-      settled = true;
-      progressSnapshotLoads.delete(type);
-      if (snapshot) progressSnapshots.set(type, snapshot);
-      resolve(snapshot ?? { total: 0, done: 0 });
-    };
-
-    worker.once("message", (message) => {
-      if (!message?.success) {
-        console.warn("Unable to read paused indexing progress:", message?.error);
-        finish();
-        return;
-      }
-      finish({ total: message.total ?? 0, done: message.done ?? 0 });
-    });
-    worker.once("error", (error) => {
-      console.warn("Unable to read paused indexing progress:", error.message);
-      finish();
-    });
-    worker.once("exit", (code) => {
-      if (code !== 0) {
-        console.warn(`Paused indexing progress worker exited with code ${code}`);
-      }
-      finish();
-    });
+  if (!progressSnapshotService) progressSnapshotService = new ProgressSnapshotService({
+    dbPath, maintenance: databaseMaintenance,
   });
+  const load = progressSnapshotService.read(type, locationGeocoderVersion).then(result => {
+    const snapshot = { total: result.total ?? 0, done: result.done ?? 0 };
+    progressSnapshots.set(type, snapshot);
+    return snapshot;
+  }, error => {
+    console.warn("Unable to read paused indexing progress:", error.message);
+    return { total: 0, done: 0 };
+  }).finally(() => progressSnapshotLoads.delete(type));
 
   progressSnapshotLoads.set(type, load);
   return load;
@@ -662,7 +687,16 @@ function getProgressSnapshot(type, locationGeocoderVersion = null) {
 
 function initDatabase() {
   if (!db) {
-    db = new Database(dbPath);
+    const connection = new Database(dbPath);
+    try {
+      verifySqliteRuntime(connection);
+      const mode = connection.pragma("journal_mode", { simple: true });
+      if ((libraryStartupMode === "wal" && mode !== "wal") || (libraryStartupMode === "rollback" && mode === "wal")) {
+        throw new Error("The library journal mode changed during startup. Close other database tools and restart Orbit.");
+      }
+      databaseMaintenance.libraryJournalMode = mode;
+      db = databaseMaintenance.registerConnection(connection);
+    } catch (error) { connection.close(); throw error; }
 
     db.exec(`
     CREATE TABLE IF NOT EXISTS files (
@@ -763,6 +797,36 @@ function initDatabase() {
   }
 }
 
+async function startLibraryDatabase() {
+  const owner = getCheckpointService();
+  try {
+    const info = await owner.start();
+    libraryStartupMode = info.mode === "wal" ? "wal" : "rollback";
+    console.info("Library SQLite policy:", JSON.stringify(info));
+  } catch (error) {
+    await owner.stop();
+    if (shutdownStarted) return;
+    if (!error.startupInfo?.safeFallback) throw error;
+    libraryStartupMode = "rollback";
+    console.warn("WAL unavailable; retaining rollback mode and automatic checkpoints:", error.message);
+  }
+  if (shutdownStarted) return;
+  initDatabase();
+}
+
+function getCheckpointService() {
+  if (!checkpointService) {
+    checkpointService = new DatabaseCheckpointService({
+      dbPath, maintenance: databaseMaintenance,
+      activateWAL: true, startupTimeoutMs: 15000,
+      journalMode: readConfig().databaseJournalMode === "delete" ? "delete" : null,
+      onChange: state => { if (state.error) console.warn("Database checkpoint maintenance:", state.error); },
+    });
+    backgroundIndexing.register(checkpointService, { maintenanceOwner: true });
+  }
+  return checkpointService;
+}
+
 function hasDatabaseTable(tableName) {
   return !!db
     .prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?")
@@ -852,7 +916,7 @@ function startThumbnailService() {
   if (thumbnailService) return thumbnailService;
   initDatabase();
   thumbnailService = new ThumbnailService({
-    db, dataDir, coordinator: backgroundIndexing, dbWriteLimit,
+    db, dataDir, coordinator: backgroundIndexing, dbWriteLimit, maintenance: databaseMaintenance,
     ffmpegPath: getFfmpegExecutablePath(),
     onStatus: (status) => {
       if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send("thumbnail-status", status);
@@ -865,15 +929,14 @@ function startThumbnailService() {
   return thumbnailService;
 }
 
-ipcMain.handle("thumbnail-status", () => startThumbnailService().getStatus());
-ipcMain.handle("thumbnail-pause", () => startThumbnailService().setPaused(true));
-ipcMain.handle("thumbnail-resume", () => startThumbnailService().setPaused(false));
-ipcMain.handle("thumbnail-retry-failed", async () => ({
-  ...await startThumbnailService().retryFailed(),
-  success: true,
-  message: "Failed thumbnails queued for retry.",
-}));
-ipcMain.handle("thumbnail-prioritize", (_event, ids) => {
+databaseIpc.handle("thumbnail-status", () => startThumbnailService().getStatus());
+databaseIpc.handle("thumbnail-pause", () => startThumbnailService().setPaused(true));
+databaseIpc.handle("thumbnail-resume", () => startThumbnailService().setPaused(false));
+databaseIpc.handle("thumbnail-retry-failed", async () => {
+  const service = await databaseMaintenance.run(startThumbnailService);
+  return { ...await service.retryFailed(), success: true, message: "Failed thumbnails queued for retry." };
+});
+databaseIpc.handle("thumbnail-prioritize", (_event, ids) => {
   const service = startThumbnailService();
   service.prioritize(ids);
   return { success: true, files: service.getReadiness(ids) };
@@ -934,7 +997,7 @@ function startFacialRecognitionService() {
   facialRecognitionService.start();
 }
 
-ipcMain.handle("read-file", async (_event, relativePath) => {
+databaseIpc.handle("read-file", async (_event, relativePath) => {
   const normalizedPath = String(relativePath).replace(/\\/g, "/");
   if (
     path.isAbsolute(normalizedPath) ||
@@ -953,7 +1016,7 @@ ipcMain.handle("read-file", async (_event, relativePath) => {
 });
 
 
-ipcMain.handle("fix-media-ids", async () => {
+databaseIpc.handle("fix-media-ids", async () => {
   try {
     initDatabase();
 
@@ -996,7 +1059,7 @@ ipcMain.handle("fix-media-ids", async () => {
   }
 });
 
-ipcMain.handle("tags:get-all", async () => {
+databaseIpc.handle("tags:get-all", async () => {
   try {
     initDatabase();
 
@@ -1012,7 +1075,7 @@ ipcMain.handle("tags:get-all", async () => {
   }
 });
 
-ipcMain.handle("tags:save", async (event, tag) => {
+databaseIpc.handle("tags:save", async (event, tag) => {
   initDatabase();
 
   if (tag.id) {
@@ -1048,14 +1111,14 @@ ipcMain.handle("tags:save", async (event, tag) => {
   }
 });
 
-ipcMain.handle("tags:delete", async (event, id) => {
+databaseIpc.handle("tags:delete", async (event, id) => {
   initDatabase();
   db.prepare("DELETE FROM tags WHERE id = ?").run(id);
   return { success: true };
 });
 
 // Config handlers
-ipcMain.handle("get-settings", async () => {
+databaseIpc.handle("get-settings", async () => {
   if (!fs.existsSync(configPath))
     fs.writeFileSync(
       configPath,
@@ -1066,7 +1129,7 @@ ipcMain.handle("get-settings", async () => {
   return readConfig();
 });
 
-ipcMain.handle("save-settings", async (event, settings) => {
+databaseIpc.handle("save-settings", async (event, settings) => {
   try {
     const currentConfig = readConfig();
     const previousSelectionMode = normalizeLocationSelectionMode(
@@ -1122,7 +1185,7 @@ ipcMain.handle("save-settings", async (event, settings) => {
   }
 });
 
-ipcMain.handle("open-orbit-location", () => {
+databaseIpc.handle("open-orbit-location", () => {
   let appPath = app.getAppPath();
 
   // In production, go two levels up to reach the app root
@@ -1133,11 +1196,11 @@ ipcMain.handle("open-orbit-location", () => {
   shell.openPath(appPath);
 });
 
-ipcMain.handle("open-data-location", () => {
+databaseIpc.handle("open-data-location", () => {
   shell.openPath(dataDir);
 });
 
-ipcMain.handle("open-resources-location", () => {
+databaseIpc.handle("open-resources-location", () => {
   const resourcesDirectory =
     resourceManager?.resourcesDirectory ??
     path.join(app.getPath("userData"), "resources");
@@ -1145,7 +1208,7 @@ ipcMain.handle("open-resources-location", () => {
   shell.openPath(resourcesDirectory);
 });
 
-ipcMain.handle("open-in-default-viewer", async (event, rawPath) => {
+databaseIpc.handle("open-in-default-viewer", async (event, rawPath) => {
   try {
     const filePath = applyDriveLetterMap(rawPath, getDriveLetterMap());
     await shell.openPath(filePath);
@@ -1157,7 +1220,7 @@ ipcMain.handle("open-in-default-viewer", async (event, rawPath) => {
 });
 
 // Folder selection
-ipcMain.handle("select-folders", async () => {
+databaseIpc.handle("select-folders", async () => {
   const result = await dialog.showOpenDialog(mainWindow, {
     properties: ["openDirectory", "multiSelections"],
     title: "Select folders to index",
@@ -1406,7 +1469,7 @@ function buildSpecialSearchWhereClause(rawFilters = {}, settings = {}) {
 // Fetch paginated files for the UI
 // Args: { offset: number, limit: number }
 // Returns: array of rows [{ id, filename, thumbnail_path, path, width, height, file_type }]
-ipcMain.handle(
+databaseIpc.handle(
   "fetch-files",
   async (
     event,
@@ -1500,7 +1563,7 @@ ipcMain.handle(
   },
 );
 
-ipcMain.handle("fetch-file-overview", async (event, { filters = {}, settings = {} }) => {
+databaseIpc.handle("fetch-file-overview", async (event, { filters = {}, settings = {} }) => {
   initDatabase();
   settings = settings ?? {};
 
@@ -1522,7 +1585,7 @@ ipcMain.handle("fetch-file-overview", async (event, { filters = {}, settings = {
   return { success: true, rows };
 });
 
-ipcMain.handle(
+databaseIpc.handle(
   "fetch-map-data",
   async (event, { filters = {}, settings = {}, viewType = "cluster" } = {}) => {
     try {
@@ -1657,7 +1720,7 @@ ipcMain.handle(
 const countriesPath = getBundledFilePath("countries_mapped.json");
 const countriesMap = JSON.parse(fs.readFileSync(countriesPath, "utf8"));
 
-ipcMain.handle("get-country-name", async (event, isoCode) => {
+databaseIpc.handle("get-country-name", async (event, isoCode) => {
   if (!isoCode) return null;
 
   // Normalize code to uppercase
@@ -1667,7 +1730,7 @@ ipcMain.handle("get-country-name", async (event, isoCode) => {
   return countriesMap[code] || null;
 });
 
-ipcMain.handle("get-filtered-files-count", async (event, args = {}) => {
+databaseIpc.handle("get-filtered-files-count", async (event, args = {}) => {
   try {
     initDatabase();
 
@@ -1691,7 +1754,7 @@ ipcMain.handle("get-filtered-files-count", async (event, args = {}) => {
   }
 });
 
-ipcMain.handle("tag:add-item", async (event, { tagId, mediaId }) => {
+databaseIpc.handle("tag:add-item", async (event, { tagId, mediaId }) => {
   try {
     initDatabase();
 
@@ -1717,7 +1780,7 @@ ipcMain.handle("tag:add-item", async (event, { tagId, mediaId }) => {
   }
 });
 
-ipcMain.handle("tag:remove-item", async (event, { tagId, mediaId }) => {
+databaseIpc.handle("tag:remove-item", async (event, { tagId, mediaId }) => {
   try {
     initDatabase();
 
@@ -1744,16 +1807,17 @@ ipcMain.handle("tag:remove-item", async (event, { tagId, mediaId }) => {
   }
 });
 
-ipcMain.handle("index-files", async (event, folders) => {
+databaseIpc.handle("index-files", async (event, folders) => {
   try {
     return await backgroundIndexing.run(async () => {
-      initDatabase();
+      await databaseMaintenance.run(() => { initDatabase(); startThumbnailService(); });
 
       for (const folder of folders) {
-        // Load existing files for this folder
-        const existingPaths = loadIndexedPaths();
-
-        db.prepare("INSERT OR IGNORE INTO folders (path) VALUES (?)").run(folder);
+        if (shutdownStarted) throw new Error("Indexing canceled during shutdown.");
+        const existingPaths = await databaseMaintenance.run(() => {
+          db.prepare("INSERT OR IGNORE INTO folders (path) VALUES (?)").run(folder);
+          return loadIndexedPaths();
+        });
 
         // Count total files once for progress tracking
         const totalFiles = countTotalFiles(folder, existingPaths);
@@ -1826,7 +1890,7 @@ const METADATA_REFRESH_GROUPS = {
   ],
 };
 
-ipcMain.handle("refresh-file-metadata", async (event, payload = {}) => {
+databaseIpc.handle("refresh-file-metadata", async (event, payload = {}) => {
   try {
     initDatabase();
 
@@ -1914,7 +1978,7 @@ ipcMain.handle("refresh-file-metadata", async (event, payload = {}) => {
   }
 });
 
-ipcMain.handle("minimize-app", (event) => {
+databaseIpc.handle("minimize-app", (event) => {
   const win = BrowserWindow.fromWebContents(event.sender);
   win.minimize();
 });
@@ -2209,7 +2273,10 @@ const os = require("os");
 const cpuCount = os.cpus().length;
 const METADATA_CONCURRENCY = Math.max(1, Math.floor(cpuCount / 2)); // 1 task per 2 cores
 const BATCH_SIZE = 1000; // insert batch size
-const dbWriteLimit = pLimit(1);
+const databaseWriteQueue = pLimit(1);
+// Admission precedes the queue: maintenance never waits on a queue slot whose
+// owner is itself waiting for admission.
+const dbWriteLimit = task => databaseMaintenance.run(() => databaseWriteQueue(databaseMaintenance.bind(task)));
 const faceAvatarLimit = pLimit(2);
 const FACE_AVATAR_SIZE = 512;
 const faceAvatarJobs = new Map();
@@ -2372,7 +2439,7 @@ async function indexFilesRecursively(
   existingPaths,
   progressCallback,
 ) {
-  const insertStmt = db.prepare(`
+  const insertStmt = await databaseMaintenance.run(() => db.prepare(`
     INSERT OR IGNORE INTO files
     (media_id, filename, path, size, created, modified, extension, folder_path,
      file_type, capture_type, device_model, camera_make, camera_model, width, height,
@@ -2380,7 +2447,7 @@ async function indexFilesRecursively(
      lens_model, iso, software, offset_time_original, megapixels,
      exposure_time, color_space, flash, aperture, focal_length, focal_length_35mm, country)
     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-  `);
+  `));
 
   const limitMetadata = pLimit(METADATA_CONCURRENCY);
 
@@ -2396,6 +2463,7 @@ async function indexFilesRecursively(
   };
 
   for await (const filePath of walkDir(rootFolder)) {
+    if (shutdownStarted) throw new Error("Indexing canceled during shutdown.");
     if (existingPaths.has(filePath)) {
       continue; // already indexed
     }
@@ -2441,7 +2509,7 @@ async function indexFilesRecursively(
   }
 }
 
-ipcMain.handle(
+databaseIpc.handle(
   "fetch-options",
   async (event, { birthDate = null, hiddenFolders = null } = {}) => {
   try {
@@ -2593,7 +2661,7 @@ function ageOnDate(birthDate, epochSeconds) {
   return age;
 }
 
-ipcMain.handle("fix-thumbnails", async () => {
+databaseIpc.handle("fix-thumbnails", async () => {
   try {
     return startThumbnailService().requestRepair();
   } catch (err) {
@@ -2602,7 +2670,7 @@ ipcMain.handle("fix-thumbnails", async () => {
   }
 });
 
-ipcMain.handle("detect-screenshots", async () => {
+databaseIpc.handle("detect-screenshots", async () => {
   try {
     initDatabase();
 
@@ -2657,7 +2725,7 @@ ipcMain.handle("detect-screenshots", async () => {
 
 // Commit file records and their durable work together; decoding never blocks a scan.
 async function insertBatch(rows, insertStmt, rootFolder) {
-  startThumbnailService();
+  await databaseMaintenance.run(startThumbnailService);
   // Transactional insert
   await dbWriteLimit(async () => {
     const insertMany = db.transaction((batch) => {
@@ -2730,7 +2798,7 @@ async function insertBatch(rows, insertStmt, rootFolder) {
   thumbnailService.wake();
 }
 
-ipcMain.handle("check-folders", async (event, folders) => {
+databaseIpc.handle("check-folders", async (event, folders) => {
   const results = {};
   for (const folder of folders) {
     try {
@@ -2751,7 +2819,7 @@ function removeCachedThumbnails(id) {
   }
 }
 
-ipcMain.handle("remove-folder-data", async (event, folderPath) => {
+databaseIpc.handle("remove-folder-data", async (event, folderPath) => {
   try {
     initDatabase();
     return await startThumbnailService().write(() => {
@@ -2820,7 +2888,7 @@ ipcMain.handle("remove-folder-data", async (event, folderPath) => {
   }
 });
 
-ipcMain.handle("remove-item-from-index", async (event, ids) => {
+databaseIpc.handle("remove-item-from-index", async (event, ids) => {
   try {
     initDatabase();
     return await startThumbnailService().write(() => {
@@ -2902,137 +2970,30 @@ ipcMain.handle("remove-item-from-index", async (event, ids) => {
   }
 });
 
-ipcMain.handle("get-storage-usage", async () => {
-  try {
-    initDatabase();
-
-    const dbFilePath = path.join(dataDir, "orbit-index.db");
-    const thumbsPath = path.join(dataDir, "thumbnails");
-    const resourcesPath =
-      resourceManager?.resourcesDirectory ??
-      path.join(app.getPath("userData"), "resources");
-
-    let dbSize = 0;
-    if (fs.existsSync(dbFilePath)) {
-      dbSize = fs.statSync(dbFilePath).size;
-    }
-
-    const getDirectorySize = (dirPath) => {
-      if (!fs.existsSync(dirPath)) return 0;
-      let totalSize = 0;
-      for (const file of fs.readdirSync(dirPath)) {
-        const filePath = path.join(dirPath, file);
-        const stats = fs.statSync(filePath);
-        if (stats.isDirectory()) totalSize += getDirectorySize(filePath);
-        else totalSize += stats.size;
+function getStorageUsageService() {
+  if (shutdownStarted) throw new Error("Orbit is shutting down.");
+  if (!storageUsageService) storageUsageService = new StorageUsageService({
+    dbPath, maintenance: databaseMaintenance,
+    thumbsPath: path.join(dataDir, "thumbnails"),
+    resourcesPath: resourceManager?.resourcesDirectory ??
+      path.join(app.getPath("userData"), "resources"),
+    onChange: (state) => {
+      if (mainWindow && !mainWindow.isDestroyed() && !mainWindow.webContents.isDestroyed()) {
+        mainWindow.webContents.send("storage-usage-updated", state);
       }
-      return totalSize;
-    };
+    },
+  });
+  return storageUsageService;
+}
 
-    const thumbSize = getDirectorySize(thumbsPath);
-    const resourcesSize = getDirectorySize(resourcesPath);
+function resumeStorageUsage() {
+  storageUsageService?.handleResume();
+}
 
-    // Per-feature row counts + byte estimates via dbstat. Some features use
-    // multiple tables, so expose them as one storage category in the UI.
-    const tableGroups = [
-      { key: "files", rowTable: "files", tableNames: ["files"] },
-      { key: "memories", rowTable: "memories", tableNames: ["memories"] },
-      { key: "tags", rowTable: "tags", tableNames: ["tags"] },
-      {
-        key: "locations",
-        rowTable: "locations",
-        tableNames: ["locations", LOCATION_METADATA_TABLE],
-      },
-      { key: "embeddings", rowTable: "embeddings", tableNames: ["embeddings"] },
-      {
-        key: "text_recognition",
-        rowTable: OCR_INDEX_TABLE,
-        tableNames: [OCR_INDEX_TABLE, OCR_METADATA_TABLE],
-        tablePrefixes: [`${OCR_FTS_TABLE}_`],
-      },
-      {
-        key: "facial_recognition",
-        rowTable: FACE_TABLE,
-        tableNames: [
-          FACE_METADATA_TABLE,
-          FACE_SCAN_TABLE,
-          FACE_TABLE,
-          PEOPLE_TABLE,
-          FACE_ASSIGNMENT_TABLE,
-          PERSON_REPRESENTATIVE_TABLE,
-          MANUAL_PERSON_TABLE,
-          MANUAL_PERSON_FACE_TABLE,
-          PERSON_EXCLUSION_TABLE,
-          FACE_SUGGESTION_TABLE,
-          IGNORED_FACE_TABLE,
-          HIDDEN_MANUAL_PERSON_TABLE,
-        ],
-      },
-      {
-        key: "removed_files",
-        rowTable: "removed_files",
-        tableNames: ["removed_files"],
-      },
-    ];
-    const tables = {};
-
-    for (const group of tableGroups) {
-      try {
-        const row = db
-          .prepare(`SELECT COUNT(*) as count FROM ${group.rowTable}`)
-          .get();
-        tables[group.key] = { rows: row?.count ?? 0, bytes: 0 };
-      } catch {
-        tables[group.key] = { rows: 0, bytes: 0 };
-      }
-    }
-
-    try {
-      const statRows = db
-        .prepare(
-          `
-        SELECT name, SUM(payload) as payload_bytes
-        FROM dbstat
-        WHERE aggregate = TRUE
-        GROUP BY name
-      `,
-        )
-        .all();
-      for (const r of statRows) {
-        const group = tableGroups.find(
-          ({ tableNames, tablePrefixes = [] }) =>
-            tableNames.includes(r.name) ||
-            tablePrefixes.some((prefix) => r.name.startsWith(prefix)),
-        );
-        if (group) {
-          tables[group.key].bytes += r.payload_bytes ?? 0;
-        }
-      }
-    } catch {
-      // dbstat not available — bytes stay 0
-    }
-
-    return {
-      appStorageUsed: dbSize + thumbSize + resourcesSize,
-      dbSize,
-      thumbSize,
-      resourcesSize,
-      tables,
-    };
-  } catch (error) {
-    console.error("Error getting storage usage:", error);
-    return {
-      appStorageUsed: 0,
-      dbSize: 0,
-      thumbSize: 0,
-      resourcesSize: 0,
-      tables: {},
-    };
-  }
-});
+registerStorageUsageHandlers(ipcMain, { getService: getStorageUsageService });
 
 // Indexed files count
-ipcMain.handle("get-indexed-files-count", async () => {
+databaseIpc.handle("get-indexed-files-count", async () => {
   try {
     initDatabase();
     const result = db.prepare("SELECT COUNT(*) as count FROM files").get();
@@ -3044,7 +3005,7 @@ ipcMain.handle("get-indexed-files-count", async () => {
 });
 
 // Compatibility entry point: all repairs use the durable service queue.
-ipcMain.handle("generate-thumbnails", async () => {
+databaseIpc.handle("generate-thumbnails", async () => {
   try {
     return startThumbnailService().requestRepair();
   } catch (err) {
@@ -3053,7 +3014,7 @@ ipcMain.handle("generate-thumbnails", async () => {
   }
 });
 
-ipcMain.handle("get-index-of-item", async (event, { itemId, settings = {} }) => {
+databaseIpc.handle("get-index-of-item", async (event, { itemId, settings = {} }) => {
   try {
     if (!db) return null;
     settings = settings ?? {};
@@ -3091,7 +3052,7 @@ ipcMain.handle("get-index-of-item", async (event, { itemId, settings = {} }) => 
   }
 });
 
-ipcMain.handle("fetch-years", async () => {
+databaseIpc.handle("fetch-years", async () => {
   initDatabase();
 
   const datePart = (fmt) => `
@@ -3163,7 +3124,7 @@ ipcMain.handle("fetch-years", async () => {
   }));
 });
 
-ipcMain.handle("fetch-months", async () => {
+databaseIpc.handle("fetch-months", async () => {
   initDatabase();
 
   const datePart = (fmt) => `
@@ -3239,7 +3200,7 @@ ipcMain.handle("fetch-months", async () => {
   }));
 });
 
-ipcMain.handle("fetch-trips", async (_, options = {}) => {
+databaseIpc.handle("fetch-trips", async (_, options = {}) => {
   initDatabase();
 
   const home = db
@@ -3408,7 +3369,7 @@ ipcMain.handle("fetch-trips", async (_, options = {}) => {
   }));
 });
 
-ipcMain.handle("fetch-on-this-day", async () => {
+databaseIpc.handle("fetch-on-this-day", async () => {
   try {
     initDatabase();
 
@@ -3511,7 +3472,7 @@ ipcMain.handle("fetch-on-this-day", async () => {
 
 // Summary cards intentionally carry compact query descriptors rather than every
 // matching media ID. Resolve the full set only after the user opens a card.
-ipcMain.handle("resolve-summary-media-ids", async (_, { selections } = {}) => {
+databaseIpc.handle("resolve-summary-media-ids", async (_, { selections } = {}) => {
   try {
     initDatabase();
     const requested = Array.isArray(selections) ? selections : [selections];
@@ -3645,7 +3606,7 @@ ipcMain.handle("resolve-summary-media-ids", async (_, { selections } = {}) => {
   }
 });
 
-ipcMain.handle("memory:get-details", async (_, { id } = {}) => {
+databaseIpc.handle("memory:get-details", async (_, { id } = {}) => {
   try {
     initDatabase();
     const memory = db.prepare(`
@@ -3663,7 +3624,7 @@ ipcMain.handle("memory:get-details", async (_, { id } = {}) => {
   }
 });
 
-ipcMain.handle(
+databaseIpc.handle(
   "add-memory",
   async (
     event,
@@ -3789,7 +3750,7 @@ ipcMain.handle(
   },
 );
 
-ipcMain.handle("fetch-memories", async () => {
+databaseIpc.handle("fetch-memories", async () => {
   try {
     initDatabase();
 
@@ -3885,7 +3846,7 @@ ipcMain.handle("fetch-memories", async () => {
   }
 });
 
-ipcMain.handle("memory:reorder", async (event, { order }) => {
+databaseIpc.handle("memory:reorder", async (event, { order }) => {
   // order: [{ id, sort_order }, ...]
   try {
     initDatabase();
@@ -3903,7 +3864,7 @@ ipcMain.handle("memory:reorder", async (event, { order }) => {
   }
 });
 
-ipcMain.handle(
+databaseIpc.handle(
   "update-memory",
   async (event, { id, title, description, color }) => {
     try {
@@ -3936,7 +3897,7 @@ ipcMain.handle(
   },
 );
 
-ipcMain.handle("delete-memory", async (event, { id }) => {
+databaseIpc.handle("delete-memory", async (event, { id }) => {
   try {
     initDatabase();
 
@@ -3962,7 +3923,7 @@ ipcMain.handle("delete-memory", async (event, { id }) => {
   }
 });
 
-ipcMain.handle("fetch-stats", async (event, { birthDate } = {}) => {
+databaseIpc.handle("fetch-stats", async (event, { birthDate } = {}) => {
   try {
     initDatabase();
 
@@ -4169,7 +4130,7 @@ ipcMain.handle("fetch-stats", async (event, { birthDate } = {}) => {
   }
 });
 
-ipcMain.handle("migrate-create-date-local", async () => {
+databaseIpc.handle("migrate-create-date-local", async () => {
   try {
     initDatabase();
 
@@ -4291,9 +4252,10 @@ function parseFilenameDateTime(filePath) {
   return `${yr}-${mo}-${dy} ${hh}:${mm}:${ss}`;
 }
 
-ipcMain.handle("cleanup-thumbnails", async () => {
+databaseIpc.handle("cleanup-thumbnails", async () => {
   try {
-    return await startThumbnailService().cleanup();
+    const service = await databaseMaintenance.run(startThumbnailService);
+    return await service.cleanup();
   } catch (err) {
     console.error("cleanup-thumbnails error:", err);
     return { success: false, error: err.message };
@@ -4303,7 +4265,7 @@ ipcMain.handle("cleanup-thumbnails", async () => {
 // Remove derived records that outlived their source rows.  These tables do not
 // use foreign keys because the indexing workers access the database
 // independently, so this is kept as an explicit maintenance action.
-ipcMain.handle("cleanup-orphaned-index-data", async () => {
+databaseIpc.handle("cleanup-orphaned-index-data", async () => {
   try {
     initDatabase();
 
@@ -4347,7 +4309,7 @@ ipcMain.handle("cleanup-orphaned-index-data", async () => {
 });
 
 // Overwrite a tag's media_ids entirely (enables removing items)
-ipcMain.handle("tag:set-items", async (event, { tagId, mediaIds }) => {
+databaseIpc.handle("tag:set-items", async (event, { tagId, mediaIds }) => {
   try {
     initDatabase();
     if (!tagId || !Array.isArray(mediaIds)) {
@@ -4367,7 +4329,7 @@ ipcMain.handle("tag:set-items", async (event, { tagId, mediaIds }) => {
 });
 
 // Overwrite a memory's media_ids entirely (enables removing items)
-ipcMain.handle("memory:set-items", async (event, { memoryId, mediaIds }) => {
+databaseIpc.handle("memory:set-items", async (event, { memoryId, mediaIds }) => {
   try {
     initDatabase();
     if (!memoryId || !Array.isArray(mediaIds)) {
@@ -4390,7 +4352,7 @@ ipcMain.handle("memory:set-items", async (event, { memoryId, mediaIds }) => {
 // Add "driveLetterMap": {} to your defaultConfig object.
 // Format: { "D:/Photos": "E:", "C:/OldDrive/Media": "F:" }
 
-ipcMain.handle("get-drive-letter-map", () => {
+databaseIpc.handle("get-drive-letter-map", () => {
   try {
     const config = JSON.parse(fs.readFileSync(configPath, "utf8"));
     return config.driveLetterMap || {};
@@ -4399,7 +4361,7 @@ ipcMain.handle("get-drive-letter-map", () => {
   }
 });
 
-ipcMain.handle("save-drive-letter-map", (event, map) => {
+databaseIpc.handle("save-drive-letter-map", (event, map) => {
   try {
     const config = JSON.parse(fs.readFileSync(configPath, "utf8"));
     config.driveLetterMap = map;
@@ -4412,7 +4374,7 @@ ipcMain.handle("save-drive-letter-map", (event, map) => {
 });
 
 /** Return current embedding progress */
-ipcMain.handle("embedding:get-status", async (_event, { loadModel = false } = {}) => {
+databaseIpc.handle("embedding:get-status", async (_event, { loadModel = false } = {}) => {
   if (loadModel) {
     startEmbeddingService();
     embeddingService?.start();
@@ -4437,7 +4399,7 @@ ipcMain.handle("embedding:get-status", async (_event, { loadModel = false } = {}
 });
 
 /** Pause/resume from the renderer (optional — e.g. during active media browsing) */
-ipcMain.handle("embedding:pause", () => {
+databaseIpc.handle("embedding:pause", () => {
   embeddingService?.pause();
   try {
     saveConfigPatch({ smartSearchPaused: true });
@@ -4448,7 +4410,7 @@ ipcMain.handle("embedding:pause", () => {
   }
 },
 );
-ipcMain.handle("embedding:resume", () => {
+databaseIpc.handle("embedding:resume", () => {
   try {
     saveConfigPatch({ smartSearchPaused: false });
     if (!embeddingService) startEmbeddingService();
@@ -4469,7 +4431,7 @@ ipcMain.handle("embedding:resume", () => {
  * Embed the query text via the child process,
  * then score all stored image vectors and return top-K file IDs.
  */
-// ipcMain.handle("embedding:search", async (event, { query, topK = 200, threshold = 0.20 }) => {
+// databaseIpc.handle("embedding:search", async (event, { query, topK = 200, threshold = 0.20 }) => {
 //   if (!embeddingService?._pipelineReady) {
 //     return { success: false, error: "Model not ready yet", results: [] };
 //   }
@@ -4542,7 +4504,7 @@ ipcMain.handle("embedding:resume", () => {
 //   }
 // });
 
-ipcMain.handle(
+databaseIpc.handle(
   "embedding:search",
   async (event, { query, topK = 200, threshold = 0.2, filters = {}, settings = {} }) => {
     if (!embeddingService?._pipelineReady) {
@@ -4613,7 +4575,7 @@ ipcMain.handle(
   },
 );
 
-ipcMain.handle(
+databaseIpc.handle(
   "embedding:search-by-id",
   async (event, { fileId, topK = 200, threshold = 0.2 }) => {
     if (!embeddingService?._pipelineReady) {
@@ -4697,7 +4659,7 @@ ipcMain.handle(
   },
 );
 
-ipcMain.handle("embedding:has-embedding", async (event, fileId) => {
+databaseIpc.handle("embedding:has-embedding", async (event, fileId) => {
   try {
     initDatabase();
     const row = db
@@ -4712,7 +4674,7 @@ ipcMain.handle("embedding:has-embedding", async (event, fileId) => {
 // ─── Location service IPC ──────────────────────────────────────────────────
 
 /** Current progress snapshot */
-ipcMain.handle("location:get-status", async () => {
+databaseIpc.handle("location:get-status", async () => {
   const resource = getResourceStatus("places");
   if (!locationService || !locationService._worker) {
     const progress = await getProgressSnapshot(
@@ -4735,7 +4697,7 @@ ipcMain.handle("location:get-status", async () => {
   return { ...locationService.getStatus(), resource };
 });
 
-ipcMain.handle("ocr:get-status", async (_event, { loadModel = false } = {}) => {
+databaseIpc.handle("ocr:get-status", async (_event, { loadModel = false } = {}) => {
   if (loadModel) {
     startOcrService();
     ocrService?.start();
@@ -4758,7 +4720,7 @@ ipcMain.handle("ocr:get-status", async (_event, { loadModel = false } = {}) => {
   return { ...ocrService.getStatus(), resource };
 });
 
-ipcMain.handle("ocr:pause", () => {
+databaseIpc.handle("ocr:pause", () => {
   ocrService?.pause();
   try {
     saveConfigPatch({ ocrIndexingPaused: true });
@@ -4768,7 +4730,7 @@ ipcMain.handle("ocr:pause", () => {
   }
 });
 
-ipcMain.handle("ocr:resume", () => {
+databaseIpc.handle("ocr:resume", () => {
   try {
     saveConfigPatch({ ocrIndexingPaused: false });
     if (!ocrService) startOcrService();
@@ -4784,7 +4746,7 @@ ipcMain.handle("ocr:resume", () => {
 
 // ─── Facial-recognition service IPC ────────────────────────────────────────
 
-ipcMain.handle("facial-recognition:get-status", async () => {
+databaseIpc.handle("facial-recognition:get-status", async () => {
   const resource = getResourceStatus("facial-recognition");
   if (!facialRecognitionService || !facialRecognitionService._worker) {
     const progress = await getProgressSnapshot("facial-recognition");
@@ -4803,7 +4765,7 @@ ipcMain.handle("facial-recognition:get-status", async () => {
   return { ...facialRecognitionService.getStatus(), resource };
 });
 
-ipcMain.handle("facial-recognition:pause", () => {
+databaseIpc.handle("facial-recognition:pause", () => {
   facialRecognitionService?.pause();
   try {
     saveConfigPatch({ facialRecognitionPaused: true });
@@ -4813,7 +4775,7 @@ ipcMain.handle("facial-recognition:pause", () => {
   }
 });
 
-ipcMain.handle("facial-recognition:resume", () => {
+databaseIpc.handle("facial-recognition:resume", () => {
   try {
     saveConfigPatch({ facialRecognitionPaused: false });
     if (!facialRecognitionService) startFacialRecognitionService();
@@ -4827,7 +4789,7 @@ ipcMain.handle("facial-recognition:resume", () => {
   }
 });
 
-ipcMain.handle("facial-recognition:rebuild", () => {
+databaseIpc.handle("facial-recognition:rebuild", () => {
   try {
     if (!facialRecognitionService) startFacialRecognitionService();
     facialRecognitionService?.rebuild();
@@ -4837,7 +4799,7 @@ ipcMain.handle("facial-recognition:rebuild", () => {
   }
 });
 
-ipcMain.handle("people:recluster", async () => {
+databaseIpc.handle("people:recluster", async () => {
   try {
     if (!resourceManager?.isInstalled("facial-recognition")) {
       return { success: false, error: "Download Facial Recognition before regrouping people." };
@@ -4851,7 +4813,7 @@ ipcMain.handle("people:recluster", async () => {
   }
 });
 
-ipcMain.handle("people:next-suggestion", (_event, { minimumPhotos } = {}) => {
+databaseIpc.handle("people:next-suggestion", (_event, { minimumPhotos } = {}) => {
   try {
     initDatabase();
     if (![PEOPLE_TABLE, FACE_TABLE, FACE_ASSIGNMENT_TABLE, MANUAL_PERSON_FACE_TABLE, PERSON_EXCLUSION_TABLE, FACE_SUGGESTION_TABLE].every(hasDatabaseTable)) {
@@ -4908,7 +4870,7 @@ ipcMain.handle("people:next-suggestion", (_event, { minimumPhotos } = {}) => {
   }
 });
 
-ipcMain.handle("people:list-similar", (_event, { personId } = {}) => {
+databaseIpc.handle("people:list-similar", (_event, { personId } = {}) => {
   try {
     initDatabase();
     const parsedPersonId = Number(personId);
@@ -4963,7 +4925,7 @@ ipcMain.handle("people:list-similar", (_event, { personId } = {}) => {
   }
 });
 
-ipcMain.handle("people:decision", async (_event, { kind, firstPersonId, secondPersonId } = {}) => {
+databaseIpc.handle("people:decision", async (_event, { kind, firstPersonId, secondPersonId } = {}) => {
   try {
     if (!resourceManager?.isInstalled("facial-recognition")) {
       return { success: false, error: "Download Facial Recognition before reviewing matches." };
@@ -4977,7 +4939,7 @@ ipcMain.handle("people:decision", async (_event, { kind, firstPersonId, secondPe
   }
 });
 
-ipcMain.handle("people:bulk-decision", async (_event, { kind, personIds, targetPersonId } = {}) => {
+databaseIpc.handle("people:bulk-decision", async (_event, { kind, personIds, targetPersonId } = {}) => {
   try {
     if (!resourceManager?.isInstalled("facial-recognition")) {
       return { success: false, error: "Download Facial Recognition before changing people." };
@@ -4995,7 +4957,7 @@ ipcMain.handle("people:bulk-decision", async (_event, { kind, personIds, targetP
   }
 });
 
-ipcMain.handle("people:action", async (_event, { action, personId, value } = {}) => {
+databaseIpc.handle("people:action", async (_event, { action, personId, value } = {}) => {
   try {
     if (!resourceManager?.isInstalled("facial-recognition")) {
       return { success: false, error: "Download Facial Recognition before changing people." };
@@ -5013,7 +4975,7 @@ ipcMain.handle("people:action", async (_event, { action, personId, value } = {})
   }
 });
 
-ipcMain.handle("people:list-faces", (_event, { fileId, personId } = {}) => {
+databaseIpc.handle("people:list-faces", (_event, { fileId, personId } = {}) => {
   try {
     initDatabase();
     const parsedFileId = Number(fileId);
@@ -5045,7 +5007,7 @@ ipcMain.handle("people:list-faces", (_event, { fileId, personId } = {}) => {
   }
 });
 
-ipcMain.handle("people:is-file-processed", (_event, { fileId } = {}) => {
+databaseIpc.handle("people:is-file-processed", (_event, { fileId } = {}) => {
   try {
     initDatabase();
     const parsedFileId = Number(fileId);
@@ -5064,7 +5026,7 @@ ipcMain.handle("people:is-file-processed", (_event, { fileId } = {}) => {
   }
 });
 
-ipcMain.handle("people:list-people-in-file", (_event, { fileId } = {}) => {
+databaseIpc.handle("people:list-people-in-file", (_event, { fileId } = {}) => {
   try {
     initDatabase();
     const parsedFileId = Number(fileId);
@@ -5106,7 +5068,7 @@ ipcMain.handle("people:list-people-in-file", (_event, { fileId } = {}) => {
   }
 });
 
-ipcMain.handle("people:list-person-faces", (_event, { personId } = {}) => {
+databaseIpc.handle("people:list-person-faces", (_event, { personId } = {}) => {
   try {
     initDatabase();
     const parsedPersonId = Number(personId);
@@ -5136,7 +5098,7 @@ ipcMain.handle("people:list-person-faces", (_event, { personId } = {}) => {
   }
 });
 
-ipcMain.handle("people:face-action", async (_event, { action, faceId, targetPersonId } = {}) => {
+databaseIpc.handle("people:face-action", async (_event, { action, faceId, targetPersonId } = {}) => {
   try {
     if (!resourceManager?.isInstalled("facial-recognition")) {
       return { success: false, error: "Download Facial Recognition before changing people." };
@@ -5154,7 +5116,7 @@ ipcMain.handle("people:face-action", async (_event, { action, faceId, targetPers
   }
 });
 
-ipcMain.handle("people:ensure-face-avatar", async (_event, { faceId } = {}) => {
+databaseIpc.handle("people:ensure-face-avatar", async (_event, { faceId } = {}) => {
   try {
     initDatabase();
     const parsedFaceId = Number(faceId);
@@ -5187,7 +5149,7 @@ ipcMain.handle("people:ensure-face-avatar", async (_event, { faceId } = {}) => {
   }
 });
 
-ipcMain.handle("people:list", () => {
+databaseIpc.handle("people:list", () => {
   try {
     initDatabase();
     if (!hasDatabaseTable(PEOPLE_TABLE) || !hasDatabaseTable(FACE_TABLE) || !hasDatabaseTable(FACE_ASSIGNMENT_TABLE)) {
@@ -5238,7 +5200,7 @@ ipcMain.handle("people:list", () => {
   }
 });
 
-ipcMain.handle("people:get-file-metadata", async (_event, { fileId, minimumPhotos, includeHidden } = {}) => {
+databaseIpc.handle("people:get-file-metadata", async (_event, { fileId, minimumPhotos, includeHidden } = {}) => {
   try {
     if (!resourceManager?.isInstalled("facial-recognition")) return { success: true, data: [] };
     if (!facialRecognitionService) startFacialRecognitionService();
@@ -5250,7 +5212,7 @@ ipcMain.handle("people:get-file-metadata", async (_event, { fileId, minimumPhoto
   }
 });
 
-ipcMain.handle("people:list-page", async (_event, { offset, limit, query, includeHidden, minimumPhotos } = {}) => {
+databaseIpc.handle("people:list-page", async (_event, { offset, limit, query, includeHidden, minimumPhotos } = {}) => {
   try {
     if (!resourceManager?.isInstalled("facial-recognition")) return { success: true, data: [], total: 0 };
     if (!facialRecognitionService) startFacialRecognitionService();
@@ -5265,7 +5227,7 @@ ipcMain.handle("people:list-page", async (_event, { offset, limit, query, includ
 // The Explorer picker returns a small searchable page, but keeps the same
 // primary ordering as the People view: people with the most distinct media
 // items first. Hidden people are deliberately excluded from assignments.
-ipcMain.handle("people:search", (_event, { query, limit } = {}) => {
+databaseIpc.handle("people:search", (_event, { query, limit } = {}) => {
   try {
     initDatabase();
     if (![PEOPLE_TABLE, FACE_TABLE, FACE_ASSIGNMENT_TABLE].every(hasDatabaseTable)) {
@@ -5314,7 +5276,7 @@ ipcMain.handle("people:search", (_event, { query, limit } = {}) => {
   }
 });
 
-ipcMain.handle("people:preview-add-items", async (_event, { targetPersonId, fileIds } = {}) => {
+databaseIpc.handle("people:preview-add-items", async (_event, { targetPersonId, fileIds } = {}) => {
   try {
     if (!resourceManager?.isInstalled("facial-recognition")) {
       return { success: false, error: "Download Facial Recognition before changing people." };
@@ -5328,7 +5290,7 @@ ipcMain.handle("people:preview-add-items", async (_event, { targetPersonId, file
   }
 });
 
-ipcMain.handle("people:add-items", async (_event, { mode, targetPersonId, fileIds, faceIds } = {}) => {
+databaseIpc.handle("people:add-items", async (_event, { mode, targetPersonId, fileIds, faceIds } = {}) => {
   try {
     if (!resourceManager?.isInstalled("facial-recognition")) {
       return { success: false, error: "Download Facial Recognition before changing people." };
@@ -5343,7 +5305,7 @@ ipcMain.handle("people:add-items", async (_event, { mode, targetPersonId, fileId
   }
 });
 
-ipcMain.handle("people:remove-items", async (_event, { targetPersonId, fileIds } = {}) => {
+databaseIpc.handle("people:remove-items", async (_event, { targetPersonId, fileIds } = {}) => {
   try {
     if (!resourceManager?.isInstalled("facial-recognition")) {
       return { success: false, error: "Download Facial Recognition before changing people." };
@@ -5361,7 +5323,7 @@ ipcMain.handle("people:remove-items", async (_event, { targetPersonId, fileIds }
   }
 });
 
-ipcMain.handle("people:get-person-file-status", (_event, { personId, fileId } = {}) => {
+databaseIpc.handle("people:get-person-file-status", (_event, { personId, fileId } = {}) => {
   try {
     initDatabase();
     const parsedPersonId = Number(personId);
@@ -5393,7 +5355,7 @@ ipcMain.handle("people:get-person-file-status", (_event, { personId, fileId } = 
   }
 });
 
-ipcMain.handle("people:list-person-files", (_event, { personId } = {}) => {
+databaseIpc.handle("people:list-person-files", (_event, { personId } = {}) => {
   try {
     initDatabase();
     const parsedPersonId = Number(personId);
@@ -5428,7 +5390,7 @@ ipcMain.handle("people:list-person-files", (_event, { personId } = {}) => {
   }
 });
 
-ipcMain.handle("people:resolve-person-for-files", (_event, { fileIds, preferredPersonId } = {}) => {
+databaseIpc.handle("people:resolve-person-for-files", (_event, { fileIds, preferredPersonId } = {}) => {
   try {
     initDatabase();
     const ids = Array.from(new Set((Array.isArray(fileIds) ? fileIds : [])
@@ -5456,7 +5418,7 @@ ipcMain.handle("people:resolve-person-for-files", (_event, { fileIds, preferredP
   }
 });
 
-ipcMain.handle("people:get-face-metrics", (_event, { fileId, personId } = {}) => {
+databaseIpc.handle("people:get-face-metrics", (_event, { fileId, personId } = {}) => {
   try {
     initDatabase();
     const parsedFileId = Number(fileId);
@@ -5550,7 +5512,7 @@ function findOneCharacterTypoMatches(queryTerms, limit, filterSQL = "", filterPa
   return matches;
 }
 
-ipcMain.handle("ocr:search", async (_event, { query, topK = 200, filters = {}, settings = {} } = {}) => {
+databaseIpc.handle("ocr:search", async (_event, { query, topK = 200, filters = {}, settings = {} } = {}) => {
   try {
     initDatabase();
     const ftsQuery = makeFtsQuery(query);
@@ -5615,7 +5577,7 @@ function decodeOcrBoxes(blob) {
 
 // The UI does not render OCR overlays yet, but expose the compact, normalized
 // quadrilaterals now so PreviewPanel can add them without a schema migration.
-ipcMain.handle("ocr:get-for-files", async (_event, fileIds) => {
+databaseIpc.handle("ocr:get-for-files", async (_event, fileIds) => {
   try {
     initDatabase();
     if (!db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?").get(OCR_INDEX_TABLE)) {
@@ -5647,16 +5609,18 @@ ipcMain.handle("ocr:get-for-files", async (_event, fileIds) => {
   }
 });
 
-ipcMain.handle("resource:download", async (_event, requestedId) => {
+databaseIpc.handle("resource:download", async (_event, requestedId) => {
   const resourceId =
     typeof requestedId === "string" ? requestedId : requestedId?.id;
 
   try {
     const status = await resourceManager.download(resourceId);
-    if (resourceId === "smart-search") startEmbeddingService();
-    if (resourceId === "places") startLocationService();
-    if (resourceId === "ocr") startOcrService();
-    if (resourceId === "facial-recognition") startFacialRecognitionService();
+    await databaseMaintenance.run(() => {
+      if (resourceId === "smart-search") startEmbeddingService();
+      if (resourceId === "places") startLocationService();
+      if (resourceId === "ocr") startOcrService();
+      if (resourceId === "facial-recognition") startFacialRecognitionService();
+    });
     return { ok: true, status };
   } catch (error) {
     return {
@@ -5667,7 +5631,7 @@ ipcMain.handle("resource:download", async (_event, requestedId) => {
   }
 });
 
-ipcMain.handle("location:pause", () => {
+databaseIpc.handle("location:pause", () => {
   locationService?.pause();
   try {
     saveConfigPatch({ locationIndexingPaused: true });
@@ -5678,7 +5642,7 @@ ipcMain.handle("location:pause", () => {
   }
 });
 
-ipcMain.handle("location:resume", () => {
+databaseIpc.handle("location:resume", () => {
   try {
     saveConfigPatch({ locationIndexingPaused: false });
     if (!locationService) startLocationService();
@@ -5698,7 +5662,7 @@ ipcMain.handle("location:resume", () => {
  * Accepts an optional array of file IDs; if omitted returns all rows.
  * Returns: [{ file_id, country, subdivision, city }]
  */
-ipcMain.handle("location:get-for-files", async (event, fileIds) => {
+databaseIpc.handle("location:get-for-files", async (event, fileIds) => {
   try {
     initDatabase();
     const displayName = locationDisplayNameExpression(
@@ -5841,7 +5805,7 @@ function createPlaceVisitSegments(rows, getPlaces) {
 // Source: files.country  (the column on the file itself, not locations)
 // Returns: [{ country, count, ids, thumbnails }]
 
-ipcMain.handle("location:get-countries", async (event, currentSettings = {}) => {
+databaseIpc.handle("location:get-countries", async (event, currentSettings = {}) => {
   try {
     initDatabase();
 
@@ -5975,7 +5939,7 @@ ipcMain.handle("location:get-countries", async (event, currentSettings = {}) => 
 //         joined back to files for thumbnails & IDs
 // Returns: [{ country, subdivision, count, ids, thumbnails }]
 
-ipcMain.handle("location:get-regions", async (event, currentSettings = {}) => {
+databaseIpc.handle("location:get-regions", async (event, currentSettings = {}) => {
   try {
     initDatabase();
 
@@ -6109,7 +6073,7 @@ ipcMain.handle("location:get-regions", async (event, currentSettings = {}) => {
 // Source: locations.city (containing locality display name)
 // Returns: [{ country, subdivision, city, count, ids, thumbnails }]
 
-ipcMain.handle("location:get-cities", async (event, currentSettings = {}) => {
+databaseIpc.handle("location:get-cities", async (event, currentSettings = {}) => {
   try {
     initDatabase();
 
@@ -6302,7 +6266,7 @@ function applyDriveLetterMap(filePath, map) {
   return filePath;
 }
 
-ipcMain.handle(
+databaseIpc.handle(
   "fetch-timeline-months",
   async (event, { filters = {}, sortOrder = "desc", settings = {} } = {}) => {
     try {
@@ -6345,7 +6309,7 @@ ipcMain.handle(
   },
 );
 
-ipcMain.handle("get-item-by-id", async (event, id) => {
+databaseIpc.handle("get-item-by-id", async (event, id) => {
   try {
     initDatabase();
 
@@ -6364,74 +6328,17 @@ ipcMain.handle("get-item-by-id", async (event, id) => {
   }
 });
 
-// Returns filename suggestion + size estimate for the backup popup
-ipcMain.handle("get-backup-preview", async () => {
-  try {
-    const configSize = fs.existsSync(configPath)
-      ? fs.statSync(configPath).size
-      : 0;
-
-    const dbFilePath = path.join(dataDir, "orbit-index.db");
-    const dbSize = fs.existsSync(dbFilePath) ? fs.statSync(dbFilePath).size : 0;
-
-    const now = new Date();
-    const pad = (n) => String(n).padStart(2, "0");
-    const defaultFilename = `orbit-backup-${now.getFullYear()}-${pad(
-      now.getMonth() + 1,
-    )}-${pad(now.getDate())}.zip`;
-
-    return {
-      success: true,
-      configSize,
-      dbSize,
-      totalSize: configSize + dbSize,
-      defaultFilename,
-    };
-  } catch (err) {
-    console.error("get-backup-preview error:", err);
-    return { success: false, error: err.message };
-  }
+registerBackupHandlers(ipcMain, {
+  dialog,
+  getMainWindow: () => mainWindow,
+  getService: () => {
+    if (shutdownStarted) throw new Error("Orbit is shutting down.");
+    if (!backupService) backupService = new BackupService({ dbPath, configPath, maintenance: databaseMaintenance });
+    return backupService;
+  },
 });
 
-// Creates the zip. Opens a native save dialog so the user picks the destination.
-ipcMain.handle("create-backup", async (event, filename) => {
-  try {
-    const safeFilename = (filename || "orbit-backup.zip").trim() || "orbit-backup.zip";
-    const finalFilename = safeFilename.toLowerCase().endsWith(".zip")
-      ? safeFilename
-      : `${safeFilename}.zip`;
-
-    const result = await dialog.showSaveDialog(mainWindow, {
-      title: "Save Backup",
-      defaultPath: finalFilename,
-      filters: [{ name: "Zip Archives", extensions: ["zip"] }],
-    });
-
-    if (result.canceled || !result.filePath) {
-      return { success: false, canceled: true };
-    }
-
-    const zip = new AdmZip();
-
-    if (fs.existsSync(configPath)) {
-      zip.addLocalFile(configPath);
-    }
-
-    const dbFilePath = path.join(dataDir, "orbit-index.db");
-    if (fs.existsSync(dbFilePath)) {
-      zip.addLocalFile(dbFilePath);
-    }
-
-    zip.writeZip(result.filePath);
-
-    return { success: true, filePath: result.filePath };
-  } catch (err) {
-    console.error("create-backup error:", err);
-    return { success: false, error: err.message };
-  }
-});
-
-ipcMain.handle(
+databaseIpc.handle(
   "fetch-milestones",
   async (event, { excludeScreenCaptures = false } = {}) => {
   try {
@@ -6563,7 +6470,7 @@ ipcMain.handle(
   },
 );
 
-ipcMain.handle("toggle-fullscreen", () => {
+databaseIpc.handle("toggle-fullscreen", () => {
   if (mainWindow) mainWindow.setFullScreen(!mainWindow.isFullScreen());
 });
 
@@ -6571,7 +6478,7 @@ ipcMain.on("quick-minimize", () => {
   mainWindow.minimize();
 });
 
-ipcMain.handle("maximize-app", (event) => {
+databaseIpc.handle("maximize-app", (event) => {
   if (mainWindow.isMaximized()) {
     mainWindow.unmaximize();
   } else {
@@ -6587,10 +6494,28 @@ app.on("before-quit", async (event) => {
   event.preventDefault();
   if (shutdownStarted) return;
   shutdownStarted = true;
-  embeddingService?.stop();
-  locationService?.stop();
-  ocrService?.stop();
-  facialRecognitionService?.stop();
-  try { await Promise.all([thumbnailService?.stop(), exiftool.end()]); }
+  powerMonitor.removeListener("resume", resumeStorageUsage);
+  for (const timer of serviceStartupTimers) clearTimeout(timer);
+  serviceStartupTimers.clear();
+  const checkpointDrain = checkpointService?.quiesce();
+  databaseMaintenance.stopAdmission();
+  try {
+    const results = await Promise.allSettled([
+      embeddingService?.stop(), locationService?.stop(), ocrService?.stop(), facialRecognitionService?.stop(),
+      storageUsageService?.stop(), backupService?.stop(), progressSnapshotService?.stop(), thumbnailService?.stop(), exiftool.end(),
+      checkpointDrain,
+      ...progressSnapshotLoads.values(),
+    ]);
+    const failures = results.filter(result => result.status === "rejected");
+    for (const result of failures) console.warn("Database shutdown:", result.reason);
+    try {
+      await databaseMaintenance.waitUntil(() => databaseMaintenance.active.size === 0, Date.now() + 5000);
+      await checkpointService?.stop({ finalCheckpoint: failures.length === 0 });
+      if (db?.open) db.close();
+    } catch (error) {
+      console.warn("Database shutdown did not fully drain; preserve SQLite recovery files:", error);
+      await checkpointService?.stop();
+    }
+  }
   finally { shutdownComplete = true; app.quit(); }
 });

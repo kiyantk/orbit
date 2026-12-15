@@ -1,3 +1,4 @@
+const { openWorkerDatabase, closeWorkerResources } = require("./worker-database");
 /**
  * embedding-worker.js
  *
@@ -208,6 +209,7 @@ function spawnChild() {
 }
 
 function handleChildMessage(msg) {
+  if (stopped) return;
   switch (msg.type) {
 
     case "ready":
@@ -420,7 +422,7 @@ parentPort.on("message", async (msg) => {
     case "start": {
       // Receive DB path and open it here in the worker
       const Database = require("better-sqlite3");
-      db            = new Database(msg.dbPath);
+      db            = openWorkerDatabase(() => new Database(msg.dbPath, { fileMustExist: true }));
       dataDir       = msg.dataDir;
       modelCacheDir = msg.modelCacheDir;
       ensureTable();
@@ -446,15 +448,12 @@ parentPort.on("message", async (msg) => {
       paused  = false;
       clearTimeout(loopTimer);
       running = false;
-      if (child) {
-        try { child.send({ type: "stop" }); } catch {}
-        setTimeout(() => { try { child.kill(); } catch {} }, 1000);
-        child = null;
-      }
       imagePending?.reject(new Error("stopped"));
       imagePending = null;
       textPending?.reject(new Error("stopped"));
       textPending = null;
+      closeWorkerResources(parentPort, db, child);
+      db = null;
       break;
 
     case "embedText":
