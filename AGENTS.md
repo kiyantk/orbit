@@ -22,13 +22,13 @@ For example, start file discovery with `rg --files -g '!docs/**'`. Also exclude 
 | `main.js` | Electron lifecycle, windows, IPC handlers, primary database setup, file indexing, queries, configuration, and local media serving. |
 | `preload.js` | The context bridge exposing `window.electron.ipcRenderer` to the renderer. |
 | `src/App.js` | Application state, navigation, filters, and coordination of views. |
-| `src/components/` | Media explorer, previews, people, places, memories, settings, and other UI components; colocated React tests and some component styles. |
+| `src/components/` | Media explorer, previews, people, places, memories, settings, and other UI components and some component styles. |
 | `src/theme.css`, `src/App.css`, `src/index.css` | Theme tokens and shared application styles. |
-| Root `*-service.js`, `*-worker.js`, `*-process.js` | Background services, worker coordination, and processing for thumbnails, embeddings, OCR, locations, and facial recognition. Trace the relevant pipeline rather than assuming every feature uses all three layers. |
-| Root `*-schema.js` | Shared database schema helpers, table names, and processing version constants. Main schema initialization also lives in `main.js`. |
-| `background-indexing.js`, `worker-indexing-control.js` | Coordination of foreground indexing and background database writers. |
+| `services/<category>/` | Background services, workers, child processes, schemas, and related helpers grouped by service. Trace the relevant pipeline rather than assuming every feature uses all three layers. Main schema initialization also lives in `main.js`. |
+| `services/shared/`, `services/database/` | Shared indexing coordination, database policies, and worker database helpers. |
 | `resource-manager.js` | Download and installation of optional models and geographic resources. |
-| `scripts/` | Backend tests, thumbnail fixtures, diagnostics, and smoke checks. |
+| `tests/`, `src/tests/` | Backend tests, smoke checks, and fixtures; renderer React tests respectively. |
+| `scripts/` | Diagnostics, fixture generation, and test runner utilities. |
 | `public/` | Static renderer assets, geographic data, icons, and splash screen. |
 | `build/`, `dist/` | Generated renderer and distribution output; change source files instead. |
 
@@ -44,7 +44,7 @@ Run commands from the repository root:
 | `npm run dev` | Start the React development server and launch Electron after port 3000 is ready. |
 | `npm start` | Start only the React development server. Desktop features require Electron and its preload bridge. |
 | `npm run electron` | Launch Electron against the running development server at `http://localhost:3000`. |
-| `npm test -- --watchAll=false --runInBand` | Run renderer Jest tests once. Append `--runTestsByPath src/components/ExplorerView.test.js`, for example, to target a file. |
+| `npm test -- --watchAll=false --runInBand` | Run renderer Jest tests once. Append `--runTestsByPath src/tests/ExplorerView.test.js`, for example, to target a file. |
 | `npm run test:indexing` | Run background indexing and database writer coordination tests. |
 | `npm run test:thumbnails` | Run the thumbnail backend test suite. |
 | `npm run build` | Create the production renderer build, including CRA's lint checks. This does not package or validate the complete Electron app. |
@@ -53,7 +53,7 @@ Native modules such as `better-sqlite3` must match Electron's ABI. The backend t
 
 Choose verification for the affected behavior. Run relevant renderer tests and a build for UI changes; run indexing or thumbnail tests when those pipelines change. Add or adjust meaningful regression tests for changed behavior, especially IPC contracts, migrations, selection/filtering, and worker lifecycle handling. Documentation-only changes do not require application tests. Report what ran, failures, skips, and any checks that could not be completed.
 
-Packaging configuration is in `package.json` under `build`. There is currently no npm packaging script. For changes to native helpers, worker paths, or bundled resources, also verify packaged path resolution and the applicable smoke scripts in `scripts/`; inspect their required inputs first. A successful renderer build alone does not establish that the packaged app works.
+Packaging configuration is in `package.json` under `build`. There is currently no npm packaging script. For changes to native helpers, worker paths, or bundled resources, also verify packaged path resolution and the applicable smoke scripts in `tests/`; inspect their required inputs first. A successful renderer build alone does not establish that the packaged app works.
 
 ## Implementation conventions
 

@@ -26,24 +26,24 @@ const lookup = require("coordinate_to_country");
 const fsPromises = fs.promises;
 const heicDecode = require("heic-decode");
 const { Worker } = require("worker_threads");
-const EmbeddingService = requireAppModule("embedding-service");
-const LocationService  = requireAppModule("location-service");
-const OcrService = requireAppModule("ocr-service");
-const FacialRecognitionService = requireAppModule("facial-recognition-service");
+const EmbeddingService = requireAppModule("services/embedding/embedding-service");
+const LocationService  = requireAppModule("services/location/location-service");
+const OcrService = requireAppModule("services/ocr/ocr-service");
+const FacialRecognitionService = requireAppModule("services/facial-recognition/facial-recognition-service");
 const { ResourceManager } = requireAppModule("resource-manager");
-const { BackgroundIndexingCoordinator } = requireAppModule("background-indexing");
-const { summarizeThumbnailError } = requireAppModule("thumbnail-engine");
-const { ThumbnailService } = requireAppModule("thumbnail-service");
-const { ensureThumbnailSchema, ensureThumbnailJob } = requireAppModule("thumbnail-schema");
-const { createVisualAssetHandler } = requireAppModule("thumbnail-protocol");
-const { BackupService } = requireAppModule("backup-service");
-const { registerBackupHandlers } = requireAppModule("backup-ipc");
-const { StorageUsageService } = requireAppModule("storage-usage-service");
-const { ProgressSnapshotService } = requireAppModule("progress-snapshot-service");
-const { registerStorageUsageHandlers } = requireAppModule("storage-usage-ipc");
-const { DatabaseMaintenance } = requireAppModule("database-maintenance");
-const { DatabaseCheckpointService } = requireAppModule("database-checkpoint-service");
-const { verifySqliteRuntime } = requireAppModule("database-policy");
+const { BackgroundIndexingCoordinator } = requireAppModule("services/shared/background-indexing");
+const { summarizeThumbnailError } = requireAppModule("services/thumbnails/thumbnail-engine");
+const { ThumbnailService } = requireAppModule("services/thumbnails/thumbnail-service");
+const { ensureThumbnailSchema, ensureThumbnailJob } = requireAppModule("services/thumbnails/thumbnail-schema");
+const { createVisualAssetHandler } = requireAppModule("services/thumbnails/thumbnail-protocol");
+const { BackupService } = requireAppModule("services/backup/backup-service");
+const { registerBackupHandlers } = requireAppModule("services/backup/backup-ipc");
+const { StorageUsageService } = requireAppModule("services/storage/storage-usage-service");
+const { ProgressSnapshotService } = requireAppModule("services/progress/progress-snapshot-service");
+const { registerStorageUsageHandlers } = requireAppModule("services/storage/storage-usage-ipc");
+const { DatabaseMaintenance } = requireAppModule("services/database/database-maintenance");
+const { DatabaseCheckpointService } = requireAppModule("services/database/database-checkpoint-service");
+const { verifySqliteRuntime } = requireAppModule("services/database/database-policy");
 const databaseMaintenance = new DatabaseMaintenance();
 const backgroundIndexing = new BackgroundIndexingCoordinator({ maintenance: databaseMaintenance });
 // Default to database admission so a new DB-backed IPC cannot silently bypass
@@ -67,11 +67,11 @@ let libraryStartupMode = null;
 const {
   getLocationGeocoderVersion,
   normalizeLocationSelectionMode,
-} = requireAppModule("location-schema");
+} = requireAppModule("services/location/location-schema");
 const {
   OCR_FTS_TABLE,
   OCR_INDEX_TABLE,
-} = requireAppModule("ocr-schema");
+} = requireAppModule("services/ocr/ocr-schema");
 const {
   FACE_PIPELINE_VERSION,
   FACE_SCAN_TABLE,
@@ -85,7 +85,7 @@ const {
   FACE_SUGGESTION_TABLE,
   IGNORED_FACE_TABLE,
   MANUAL_PERSON_ITEM_TABLE,
-} = requireAppModule("facial-recognition-schema");
+} = requireAppModule("services/facial-recognition/facial-recognition-schema");
 const crypto = require("crypto");
 // Reuse one shuffle throughout the app session so readiness refreshes and
 // scrolling cannot reshuffle covers. A new launch can show a fresh selection.
@@ -320,7 +320,7 @@ app.whenReady().then(async () => {
     const promise = new Promise((resolve, reject) => {
       const run = () => {
         activeWorkers++;
-        const worker = new Worker(path.join(__dirname, "heic-worker.js"), {
+        const worker = new Worker(path.join(__dirname, "services/thumbnails/heic-worker.js"), {
           workerData: { filePath },
         });
         activeWorkerMap.set(filePath, worker);

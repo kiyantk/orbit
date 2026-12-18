@@ -54,11 +54,11 @@
     "start": "react-scripts start",
     "build": "react-scripts build",
     "test": "react-scripts test",
-    "test:indexing": "node scripts/background-indexing.test.cjs",
+    "test:indexing": "node tests/background-indexing.test.cjs",
     "test:thumbnails": "node scripts/test-thumbnails.cjs",
-    "test:backups": "node scripts/backup.test.cjs",
-    "test:storage": "node scripts/storage-usage.test.cjs",
-    "test:wal": "node scripts/database-wal.test.cjs",
+    "test:backups": "node tests/backup.test.cjs",
+    "test:storage": "node tests/storage-usage.test.cjs",
+    "test:wal": "node tests/database-wal.test.cjs",
     "eject": "react-scripts eject",
     "electron": "electron .",
     "postinstall": "electron-rebuild && npx electron-rebuild -f -w better-sqlite3",
@@ -82,11 +82,7 @@
       "!THUMBNAIL_SERVICE_PLAN.md",
       "!STORAGE_USAGE_PLAN.md",
       "!scripts/*thumbnail*",
-      "!scripts/background-indexing.test.cjs",
-      "!scripts/backup*.cjs",
-      "!scripts/storage*.cjs",
-      "!scripts/database-wal*.cjs",
-      "!scripts/fixtures/**/*",
+      "!tests/**/*",
       "!src/**/*.test.*",
       "database.js",
       "node_modules/**/*",
@@ -98,7 +94,7 @@
     ],
     "asarUnpack": [
       "node_modules/ffmpeg-static/**",
-      "thumbnail-python.py"
+      "services/thumbnails/thumbnail-python.py"
     ],
     "nsis": {
       "oneClick": false,

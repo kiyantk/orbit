@@ -6,7 +6,7 @@ from PIL import Image, ImageDraw
 import pillow_heif
 
 pillow_heif.register_heif_opener()
-directory = Path(__file__).parent / 'fixtures' / 'thumbnails'
+directory = Path(__file__).parent.parent / 'tests' / 'fixtures' / 'thumbnails'
 directory.mkdir(parents=True, exist_ok=True)
 image = Image.new('RGB', (384, 512), '#222222')
 draw = ImageDraw.Draw(image)
