@@ -87,6 +87,9 @@ const {
   MANUAL_PERSON_ITEM_TABLE,
 } = requireAppModule("facial-recognition-schema");
 const crypto = require("crypto");
+// Reuse one shuffle throughout the app session so readiness refreshes and
+// scrolling cannot reshuffle covers. A new launch can show a fresh selection.
+const thumbnailShuffleSeed = crypto.randomBytes(4).readUInt32LE(0);
 const { parse } = require("csv-parse/sync");
 let embeddingService = null;
 let _textPipeline = null;
@@ -690,6 +693,7 @@ function initDatabase() {
     const connection = new Database(dbPath);
     try {
       verifySqliteRuntime(connection);
+      connection.function("thumbnail_shuffle_rank", { deterministic: true }, thumbnailShuffleRank);
       const mode = connection.pragma("journal_mode", { simple: true });
       if ((libraryStartupMode === "wal" && mode !== "wal") || (libraryStartupMode === "rollback" && mode === "wal")) {
         throw new Error("The library journal mode changed during startup. Close other database tools and restart Orbit.");
@@ -3105,7 +3109,7 @@ databaseIpc.handle("fetch-years", async () => {
           
       megapixels DESC,
           
-      RANDOM()
+      thumbnail_shuffle_rank(id), id ASC
   `,
     )
     .all();
@@ -3179,7 +3183,7 @@ databaseIpc.handle("fetch-months", async () => {
           
       megapixels DESC,
           
-      RANDOM()
+      thumbnail_shuffle_rank(id), id ASC
   `,
     )
     .all();
@@ -3349,7 +3353,7 @@ databaseIpc.handle("fetch-trips", async (_, options = {}) => {
           
       megapixels DESC,
           
-      RANDOM()
+      thumbnail_shuffle_rank(f.id), f.id ASC
   `,
     )
     .all();
@@ -3412,7 +3416,7 @@ databaseIpc.handle("fetch-on-this-day", async () => {
 
     if (!rows.length) return [];
 
-    // Grab up to 20 random image thumbnails per year in one pass
+    // Grab up to 20 consistently ranked image thumbnails per year in one pass
     const thumbRows = db
       .prepare(
         `
@@ -3441,7 +3445,7 @@ databaseIpc.handle("fetch-on-this-day", async () => {
 
         megapixels DESC,
 
-        RANDOM()
+        thumbnail_shuffle_rank(id), id ASC
     `,
       )
       .all(todayMM, todayDD, currentYear);
@@ -3782,58 +3786,12 @@ databaseIpc.handle("fetch-memories", async () => {
         };
       }
 
-      // Chunk into batches of 999 to stay under SQLite's variable limit
-      const chunkSize = 999;
-      const chunks = [];
-      for (let i = 0; i < mediaIds.length; i += chunkSize) {
-        chunks.push(mediaIds.slice(i, i + chunkSize));
-      }
-
-      const thumbnails = [];
-      for (const chunk of chunks) {
-        if (thumbnails.length >= 20) break;
-
-        const remaining = 20 - thumbnails.length;
-        const rows = db
-          .prepare(
-            `
-          SELECT id, thumbnail_path
-          FROM files
-          WHERE id IN (${chunk.map(() => "?").join(",")})
-            AND file_type = 'image'
-            AND thumbnail_path IS NOT NULL
-          ORDER BY
-            (
-              CASE WHEN camera_make IS NOT NULL THEN 4 ELSE 0 END +
-              CASE WHEN camera_model IS NOT NULL THEN 3 ELSE 0 END +
-              CASE WHEN lens_model IS NOT NULL THEN 2 ELSE 0 END +
-              CASE WHEN focal_length IS NOT NULL THEN 2 ELSE 0 END +
-              CASE WHEN iso IS NOT NULL THEN 1 ELSE 0 END +
-              CASE WHEN aperture IS NOT NULL THEN 1 ELSE 0 END +
-              CASE WHEN latitude IS NOT NULL THEN 2 ELSE 0 END +
-              CASE WHEN longitude IS NOT NULL THEN 2 ELSE 0 END
-            ) DESC,
-
-            ABS((CAST(width AS REAL) / height) - 1.3) ASC,
-
-            megapixels DESC,
-
-            RANDOM()
-          LIMIT ?
-        `,
-          )
-          .all(...chunk, remaining);
-
-        thumbnails.push(...rows);
-      }
-
-      // Shuffle and limit to 20 in JS since we're merging chunks
-      const shuffled = thumbnails.sort(() => Math.random() - 0.5).slice(0, 20);
+      const thumbnails = pickThumbnails(db, mediaIds, 20);
 
       const { media_ids, ...memory } = m;
       return {
         ...memory,
-        thumbnails: shuffled,
+        thumbnails,
         total: mediaIds.length,
         selection: { type: "custom-memory", memoryId: m.id },
       };
@@ -5708,53 +5666,47 @@ databaseIpc.handle("location:get-for-files", async (event, fileIds) => {
 });
 
 // ─── Shared thumbnail helper ─────────────────────────────────────────────────
-//
-// Given an array of file IDs, returns up to `limit` thumbnail rows ordered by
-// the same "quality score" used in the memories fetch (camera metadata,
-// aspect-ratio proximity to 1.3, megapixels, then random tie-break).
-//
+function thumbnailShuffleRank(id) {
+  // Mix the file ID with the session seed without keeping a per-file cache.
+  let value = id ^ Math.floor(id / 0x100000000) ^ thumbnailShuffleSeed;
+  value = Math.imul(value ^ (value >>> 16), 0x21f0aaad);
+  value = Math.imul(value ^ (value >>> 15), 0x735a2d97);
+  return (value ^ (value >>> 15)) >>> 0;
+}
+
+// Given an array of file IDs, return up to `limit` thumbnails ranked by camera
+// metadata, aspect ratio, megapixels, then a stable session shuffle.
 function pickThumbnails(db, ids, limit = 1) {
   if (!ids || ids.length === 0) return [];
 
-  const chunkSize = 999;
-  const thumbnails = [];
-
-  for (let i = 0; i < ids.length; i += chunkSize) {
-    if (thumbnails.length >= limit) break;
-    const chunk = ids.slice(i, i + chunkSize);
-    const remaining = limit - thumbnails.length;
-
-    const rows = db
-      .prepare(
-        `
-        SELECT id, thumbnail_path
-        FROM   files
-        WHERE  id IN (${chunk.map(() => "?").join(",")})
-          AND  file_type       = 'image'
-          AND  thumbnail_path IS NOT NULL
-        ORDER BY
-          (
-            CASE WHEN camera_make   IS NOT NULL THEN 4 ELSE 0 END +
-            CASE WHEN camera_model  IS NOT NULL THEN 3 ELSE 0 END +
-            CASE WHEN lens_model    IS NOT NULL THEN 2 ELSE 0 END +
-            CASE WHEN focal_length  IS NOT NULL THEN 2 ELSE 0 END +
-            CASE WHEN iso           IS NOT NULL THEN 1 ELSE 0 END +
-            CASE WHEN aperture      IS NOT NULL THEN 1 ELSE 0 END +
-            CASE WHEN latitude      IS NOT NULL THEN 2 ELSE 0 END +
-            CASE WHEN longitude     IS NOT NULL THEN 2 ELSE 0 END
-          ) DESC,
-          ABS((CAST(width AS REAL) / height) - 1.3) ASC,
-          megapixels DESC,
-          RANDOM()
-        LIMIT ?
+  // One JSON parameter avoids SQLite's variable limit and lets every member
+  // compete for a cover, including members beyond the first batch of 999 IDs.
+  return db
+    .prepare(
       `
-      )
-      .all(...chunk, remaining);
-
-    thumbnails.push(...rows);
-  }
-
-  return thumbnails;
+      SELECT id, thumbnail_path
+      FROM   files
+      WHERE  id IN (SELECT value FROM json_each(?))
+        AND  file_type       = 'image'
+        AND  thumbnail_path IS NOT NULL
+      ORDER BY
+        (
+          CASE WHEN camera_make   IS NOT NULL THEN 4 ELSE 0 END +
+          CASE WHEN camera_model  IS NOT NULL THEN 3 ELSE 0 END +
+          CASE WHEN lens_model    IS NOT NULL THEN 2 ELSE 0 END +
+          CASE WHEN focal_length  IS NOT NULL THEN 2 ELSE 0 END +
+          CASE WHEN iso           IS NOT NULL THEN 1 ELSE 0 END +
+          CASE WHEN aperture      IS NOT NULL THEN 1 ELSE 0 END +
+          CASE WHEN latitude      IS NOT NULL THEN 2 ELSE 0 END +
+          CASE WHEN longitude     IS NOT NULL THEN 2 ELSE 0 END
+        ) DESC,
+        ABS((CAST(width AS REAL) / height) - 1.3) ASC,
+        megapixels DESC,
+        thumbnail_shuffle_rank(id), id ASC
+      LIMIT ?
+    `
+    )
+    .all(JSON.stringify(ids), limit);
 }
 
 // A visit segment continues until the place changes. This keeps consecutive

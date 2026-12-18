@@ -122,6 +122,39 @@ test("overview falls back to the base once, then retries the completed derivativ
   expect(container.querySelector("img").getAttribute("src")).toBe("orbit://thumbs/12_thumb_64.jpg?v=derived");
 });
 
+test("readiness and rerenders preserve the displayed image element for the same file", async () => {
+  const file = { id: 21, thumbnail_path: "cache" };
+  await act(async () => root.render(<ThumbnailImage file={file} alt="photo" />));
+  const image = container.querySelector("img");
+  await act(async () => image.dispatchEvent(new Event("load")));
+  await emit("thumbnails-ready", [{ id: 21, revision: "first", overviewReady: true }]);
+  expect(container.querySelector("img")).toBe(image);
+  expect(image.getAttribute("src")).toBe("orbit://thumbs/21_thumb.jpg?v=first");
+
+  await act(async () => root.render(<ThumbnailImage file={{ ...file }} alt="photo" />));
+  await emit("thumbnails-ready", [{ id: 21, revision: "repaired", overviewReady: true }]);
+  expect(container.querySelector("img")).toBe(image);
+  expect(image.getAttribute("src")).toContain("?v=repaired");
+
+  await act(async () => root.render(<ThumbnailImage file={{ id: 22, thumbnail_path: "cache" }} alt="other photo" />));
+  expect(container.querySelector("img")).not.toBe(image);
+  expect(container.querySelector("img").getAttribute("src")).toBe("orbit://thumbs/22_thumb.jpg");
+});
+
+test("overview updates and base fallback reuse the image element", async () => {
+  await act(async () => root.render(<ThumbnailImage file={23} overview />));
+  const image = container.querySelector("img");
+  await emit("thumbnails-ready", [{ id: 23, revision: "base", overviewReady: false }]);
+  expect(container.querySelector("img")).toBe(image);
+  expect(image.getAttribute("src")).toBe("orbit://thumbs/23_thumb.jpg?v=base");
+  await emit("thumbnails-ready", [{ id: 23, revision: "overview", overviewReady: true }]);
+  expect(container.querySelector("img")).toBe(image);
+  expect(image.getAttribute("src")).toBe("orbit://thumbs/23_thumb_64.jpg?v=overview");
+  await act(async () => image.dispatchEvent(new Event("error")));
+  expect(container.querySelector("img")).toBe(image);
+  expect(image.getAttribute("src")).toBe("orbit://thumbs/23_thumb.jpg?v=overview");
+});
+
 test("visible requests are deduplicated and bounded to 128 IDs per IPC batch", async () => {
   await act(async () => root.render(<>{Array.from({ length: 300 }, (_, index) =>
     <ThumbnailImage key={index} file={{ id: index + 1, thumbnail_path: null }} />)}</>));
