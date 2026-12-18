@@ -1234,6 +1234,19 @@ const SettingsView = ({
                 </select>
               </SettingsRow>
               <SettingsRow>
+                <label htmlFor="mosaic-layout">Mosaic layout (10-30% zoom)</label>
+                <select
+                  id="mosaic-layout"
+                  value={settings.mosaicLayout ?? "mobile"}
+                  onChange={handleSelect("mosaicLayout")}
+                  className="settings-itemstyle-select"
+                >
+                  <option value="mobile">Mobile (default)</option>
+                  <option value="wide">Wide</option>
+                  <option value="full">Full</option>
+                </select>
+              </SettingsRow>
+              <SettingsRow>
                 <span>Preview metadata:</span>
                 <button
                   className="settings-normal-button"

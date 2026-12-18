@@ -466,6 +466,23 @@ test('visible readiness snapshots accept bounded file IDs and recover already-pu
     id, thumbnail_path: f.service.basePath(id), revision: f.job(id).token, overviewReady: true,
   }]);
   assert.deepEqual(f.service.getReadiness({ path: 'C:/arbitrary.jpg' }), []);
+  const handlers = new Map();
+  const mainSource = fs.readFileSync(path.join(__dirname, '../main.js'), 'utf8');
+  const registration = mainSource.match(/databaseIpc\.handle\("thumbnail-readiness",[\s\S]*?\n\}\)\);/)[0];
+  vm.runInNewContext(registration, {
+    databaseIpc: { handle: (name, handler) => handlers.set(name, handler) },
+    startThumbnailService: () => ({ getReadiness: ids => f.service.getReadiness(ids) }),
+  });
+  const response = handlers.get('thumbnail-readiness')(null, [id]);
+  assert.equal(response.success, true);
+  assert.deepEqual(response.files, f.service.getReadiness([id]));
+  const original = f.db.prepare('SELECT size, modified, path FROM files WHERE id = ?').get(id);
+  for (const column of ['size', 'modified', 'path']) {
+    f.db.prepare(`UPDATE files SET ${column} = ? WHERE id = ?`).run(column === 'path' ? 'other.jpg' : original[column] + 1, id);
+    assert.deepEqual(f.service.getReadiness([id]), [], `${column} mismatch must not publish stale readiness`);
+    f.db.prepare(`UPDATE files SET ${column} = ? WHERE id = ?`).run(original[column], id);
+  }
+  assert.deepEqual(f.service.getReadiness([...Array(128).fill(-1), id]), [], 'ID requests remain capped at 128');
   await f.service.write(() => f.db.prepare('DELETE FROM files WHERE id = ?').run(id));
   assert.deepEqual(f.service.getReadiness([id]), []);
 });

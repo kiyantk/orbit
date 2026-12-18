@@ -13,6 +13,7 @@ import Popup from "./Popup";
 import { SnackbarProvider, enqueueSnackbar } from "notistack";
 import TimelineOverlay from "./TimelineOverlay";
 import OverviewMosaic from "./OverviewMosaic";
+import { computeMosaicLayout } from "../mosaicLayout";
 import ThumbnailImage from "./ThumbnailImage";
 import { subscribeThumbnailBatches } from "../thumbnailUpdates";
 
@@ -1088,6 +1089,11 @@ const fetchPageForIndex = useCallback(
     [onSelect],
   );
 
+  const handleMosaicSelect = useCallback(
+    (item) => handleSelect(item, "single"),
+    [handleSelect],
+  );
+
   const handleClick = useCallback(
     (e, item) => {
       // if (!folderStatuses[item.folder_path]) return;
@@ -1760,10 +1766,8 @@ useEffect(() => {
       mosaicScrollTopRef.current = mosaicScrollTop;
 
       // Compute mosaic layout to reverse-map to item index
-      const tileSize = Math.max(14, 42 * (scale / 0.4));
-      const mosaicCols = Math.max(
-        1,
-        Math.floor(Math.min(containerWidth, 400) / tileSize),
+      const { tileSize, cols: mosaicCols } = computeMosaicLayout(
+        scale, containerWidth, totalCount, currentSettings?.mosaicLayout,
       );
       const topRow = Math.floor(mosaicScrollTop / tileSize);
 
@@ -1772,7 +1776,7 @@ useEffect(() => {
         offsetWithinRow: mosaicScrollTop - topRow * tileSize,
       };
     },
-    [scale, containerWidth],
+    [scale, containerWidth, totalCount, currentSettings?.mosaicLayout],
   );
 
   useEffect(() => {
@@ -2126,6 +2130,7 @@ useEffect(() => {
               {scale < 0.4 ? (
                 <OverviewMosaic
                   scale={scale}
+                  mosaicLayout={currentSettings?.mosaicLayout}
                   fetchItems={(startIndex, endIndex) =>
                     overviewIndexRef.current.slice(startIndex, endIndex)
                   }
@@ -2133,7 +2138,7 @@ useEffect(() => {
                   containerWidth={containerWidth}
                   containerHeight={gridHeight}
                   scrollTop={currentScrollTop}
-                  onSelectItem={(item) => handleSelect(item, "single")}
+                  onSelectItem={handleMosaicSelect}
                   onMosaicScroll={handleMosaicScroll}
                 />
               ) : (

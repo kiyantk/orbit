@@ -578,6 +578,7 @@ const defaultConfig = {
   placesRegionNames: "english",
   placesCountryNames: "name",
   explorerDateScroll: true,
+  mosaicLayout: "mobile",
   mapStyle: "default",
   tableStyle: "comfortable",
   mediaFilter: "none",
@@ -945,6 +946,11 @@ databaseIpc.handle("thumbnail-prioritize", (_event, ids) => {
   service.prioritize(ids);
   return { success: true, files: service.getReadiness(ids) };
 });
+
+// Small indexed snapshots for mounted tiles; this does not queue generation.
+databaseIpc.handle("thumbnail-readiness", (_event, ids) => ({
+  success: true, files: startThumbnailService().getReadiness(ids),
+}));
 
 function startLocationService() {
   if (locationService) return;

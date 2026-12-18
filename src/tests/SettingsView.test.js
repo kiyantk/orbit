@@ -56,14 +56,39 @@ afterEach(async () => {
   jest.useRealTimers();
 });
 
-async function renderSettings() {
-  await act(async () => root.render(<SettingsView currentSettings={settings} newTab="Storage"
-    applySettings={() => {}} folderStatuses={{}} />));
+async function renderSettings(newTab = "Storage", applySettings = () => {}) {
+  await act(async () => root.render(<SettingsView currentSettings={settings} newTab={newTab}
+    applySettings={applySettings} folderStatuses={{}} />));
 }
 async function emit(state) {
   cached = state;
   await act(async () => handlers.get("storage-usage-updated")?.forEach((handler) => handler(state)));
 }
+
+test("defaults to Mobile mosaic layout and saves each width choice", async () => {
+  const applySettings = jest.fn();
+  await renderSettings("Explorer", applySettings);
+  const select = container.querySelector("#mosaic-layout");
+  expect(select.value).toBe("mobile");
+  expect(Array.from(select.options, (option) => option.textContent))
+    .toEqual(["Mobile (default)", "Wide", "Full"]);
+  for (const mode of ["wide", "full", "mobile"]) {
+    await act(async () => {
+      select.value = mode;
+      select.dispatchEvent(new Event("change", { bubbles: true }));
+    });
+    expect(applySettings).toHaveBeenLastCalledWith(expect.objectContaining({ mosaicLayout: mode }));
+    expect(calls("save-settings").slice(-1)[0][1]).toEqual(expect.objectContaining({ mosaicLayout: mode }));
+  }
+});
+
+test("loads the saved mosaic layout", async () => {
+  const baseInvoke = invoke.getMockImplementation();
+  invoke.mockImplementation((channel) => channel === "get-settings"
+    ? Promise.resolve({ ...settings, mosaicLayout: "full" }) : baseInvoke(channel));
+  await renderSettings("Explorer");
+  expect(container.querySelector("#mosaic-layout").value).toBe("full");
+});
 
 test("renders cached charts and freshness without starting collection", async () => {
   cached = snapshot({ warnings: ["Database estimates unavailable (dbstat is not installed)."] });

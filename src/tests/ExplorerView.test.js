@@ -21,8 +21,8 @@ jest.mock("react-virtualized", () => {
   };
 });
 
-jest.mock("../components/OverviewMosaic", () => ({ fetchItems, totalCount }) => (
-  <div className="overview-mosaic">
+jest.mock("../components/OverviewMosaic", () => ({ fetchItems, totalCount, mosaicLayout }) => (
+  <div className="overview-mosaic" data-layout={mosaicLayout}>
     {fetchItems(0, totalCount).map((item) => <span key={item.id}>{item.id}</span>)}
   </div>
 ));
@@ -173,6 +173,11 @@ test("renders the first page with its count before requesting the timeline", asy
   expect(requests("fetch-timeline-months")).toHaveLength(1);
   expect(container.querySelector(".timeline-overlay").textContent).toBe("2025");
   expect(requests("fetch-file-overview")).toHaveLength(0);
+});
+
+test.each(["mobile", "wide", "full"])("passes the %s layout setting to the mosaic", async (mosaicLayout) => {
+  await renderExplorer({ explorerScale: 0.1, currentSettings: { mosaicLayout } });
+  expect(container.querySelector(".overview-mosaic").dataset.layout).toBe(mosaicLayout);
 });
 
 test("loads the overview only on entering mosaic mode, not for each zoom step", async () => {

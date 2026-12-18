@@ -3,7 +3,7 @@ import { createRoot } from "react-dom/client";
 import ThumbnailStatus from "../components/ThumbnailStatus";
 import ThumbnailImage from "../components/ThumbnailImage";
 import SettingsView from "../components/SettingsView";
-import { useThumbnailRefresh } from "../thumbnailUpdates";
+import { retainOverviewThumbnail, useThumbnailEvents, useThumbnailRefresh } from "../thumbnailUpdates";
 
 let root, container, handlers, invoke, status;
 const settings = { indexedFolders: [], hiddenFolders: [] };
@@ -17,6 +17,7 @@ beforeEach(() => {
   handlers = new Map();
   status = { total: 100, done: 20, remaining: 80, failed: 2, unsupported: 3, unavailable: 4, paused: false, state: "generating" };
   invoke = jest.fn(async channel => {
+    if (channel === "thumbnail-readiness") return { success: true, files: [] };
     if (channel === "get-settings") return settings;
     if (channel === "save-settings") return { success: true };
     if (channel === "thumbnail-pause") status = { ...status, paused: true };
@@ -113,6 +114,7 @@ test("readiness replaces a placeholder and retries an image that already failed 
 
 test("overview falls back to the base once, then retries the completed derivative", async () => {
   await act(async () => root.render(<ThumbnailImage file={{ id: 12, thumbnail_path: "cache" }} overview fallback={<span>Pending</span>} />));
+  await act(async () => jest.advanceTimersByTime(0));
   expect(container.querySelector("img").getAttribute("src")).toContain("_thumb_64.jpg");
   await act(async () => container.querySelector("img").dispatchEvent(new Event("error")));
   expect(container.querySelector("img").getAttribute("src")).toBe("orbit://thumbs/12_thumb.jpg");
@@ -143,8 +145,8 @@ test("readiness and rerenders preserve the displayed image element for the same 
 
 test("overview updates and base fallback reuse the image element", async () => {
   await act(async () => root.render(<ThumbnailImage file={23} overview />));
-  const image = container.querySelector("img");
   await emit("thumbnails-ready", [{ id: 23, revision: "base", overviewReady: false }]);
+  const image = container.querySelector("img");
   expect(container.querySelector("img")).toBe(image);
   expect(image.getAttribute("src")).toBe("orbit://thumbs/23_thumb.jpg?v=base");
   await emit("thumbnails-ready", [{ id: 23, revision: "overview", overviewReady: true }]);
@@ -169,6 +171,134 @@ test("visible requests are deduplicated and bounded to 128 IDs per IPC batch", a
   const ids = calls.flatMap(([, values]) => values);
   expect(new Set(ids).size).toBe(300);
   expect(ids.every(id => Number.isSafeInteger(id) && id > 0)).toBe(true);
+});
+
+test("overview loads a versioned source directly after a read-only readiness lookup", async () => {
+  invoke.mockImplementation(async (channel, ids) => {
+    expect(channel).toBe("thumbnail-readiness");
+    return { success: true, files: ids.map(id => ({ id, thumbnail_path: "cache", revision: "ready", overviewReady: true })) };
+  });
+  await act(async () => root.render(<ThumbnailImage file={{ id: 101, thumbnail_path: "cache" }} overview />));
+  expect(container.querySelector("img")).toBeNull();
+  await act(async () => jest.advanceTimersByTime(0));
+  const image = container.querySelector("img");
+  expect(image.getAttribute("src")).toBe("orbit://thumbs/101_thumb_64.jpg?v=ready");
+  await act(async () => jest.advanceTimersByTime(200));
+  expect(invoke).toHaveBeenCalledTimes(1);
+  await emit("thumbnails-ready", [{ id: 101, revision: "replacement", overviewReady: true }]);
+  expect(container.querySelector("img")).toBe(image);
+  expect(image.getAttribute("src")).toContain("?v=replacement");
+});
+
+test("readiness drains more than 512 mounted IDs in bounded batches without generation requests", async () => {
+  invoke.mockImplementation(async (channel, ids) => {
+    expect(channel).toBe("thumbnail-readiness");
+    return { success: true, files: ids.map(id => ({ id, revision: "ready", overviewReady: true })) };
+  });
+  await act(async () => root.render(<>{Array.from({ length: 530 }, (_, index) =>
+    <ThumbnailImage key={index} file={{ id: index + 1, thumbnail_path: "cache" }} overview />)}</>));
+  for (let batch = 0; batch < 6; batch++) await act(async () => jest.runOnlyPendingTimers());
+  const calls = invoke.mock.calls;
+  expect(calls).toHaveLength(5);
+  expect(calls.every(([, ids]) => ids.length <= 128)).toBe(true);
+  expect(new Set(calls.flatMap(([, ids]) => ids)).size).toBe(530);
+  expect(container.querySelectorAll("img")).toHaveLength(530);
+});
+
+test("visible readiness precedes overscan and speculative preload interest", async () => {
+  invoke.mockImplementation(async (channel, ids) => ({
+    files: ids.map(id => ({ id, revision: "ready", overviewReady: true })),
+  }));
+  const release = retainOverviewThumbnail(601, "prefetch");
+  try {
+    await act(async () => root.render(<>
+      <ThumbnailImage file={602} overview thumbnailPriority="nearby" />
+      <ThumbnailImage file={603} overview />
+    </>));
+    await act(async () => jest.advanceTimersByTime(0));
+    expect(invoke).toHaveBeenCalledWith("thumbnail-readiness", [603, 602, 601]);
+    expect(invoke).toHaveBeenCalledTimes(1);
+  } finally { release(); }
+});
+
+test("late readiness snapshots cannot replace live publications or a new connection's state", async () => {
+  let resolve;
+  invoke.mockImplementation(() => new Promise(done => { resolve = done; }));
+  await act(async () => root.render(<ThumbnailImage file={201} overview />));
+  await act(async () => jest.advanceTimersByTime(0));
+  await emit("thumbnails-ready", [{ id: 201, revision: "new", overviewReady: true }]);
+  await act(async () => resolve({ files: [{ id: 201, revision: "old", overviewReady: true }] }));
+  expect(container.querySelector("img").getAttribute("src")).toContain("?v=new");
+
+  await act(async () => root.render(<ThumbnailImage file={202} overview />));
+  await act(async () => jest.runOnlyPendingTimers());
+  const staleResolve = resolve;
+  await act(async () => root.render(null));
+  await act(async () => root.render(<ThumbnailImage file={202} overview />));
+  await emit("thumbnails-ready", [{ id: 202, revision: "latest", overviewReady: true }]);
+  await act(async () => staleResolve({ files: [{ id: 202, revision: "stale", overviewReady: true }] }));
+  expect(container.querySelector("img").getAttribute("src")).toContain("?v=latest");
+});
+
+test("obsolete queued lookups are removed and failed lookups retain legacy loading and repair", async () => {
+  await act(async () => root.render(<ThumbnailImage file={301} overview />));
+  await act(async () => root.render(null));
+  await act(async () => jest.runOnlyPendingTimers());
+  expect(invoke).not.toHaveBeenCalled();
+  invoke.mockRejectedValueOnce(new Error("unavailable"));
+  await act(async () => root.render(<ThumbnailImage file={{ id: 302, thumbnail_path: "cache" }} overview />));
+  await act(async () => jest.advanceTimersByTime(0));
+  expect(container.querySelector("img").getAttribute("src")).toBe("orbit://thumbs/302_thumb_64.jpg");
+  await emit("thumbnails-ready", [{ id: 302, revision: "fixed", overviewReady: true }]);
+  expect(container.querySelector("img").getAttribute("src")).toContain("?v=fixed");
+});
+
+test("an obsolete snapshot is discarded when a tile remounts while App retains the connection", async () => {
+  let resolve;
+  invoke.mockImplementationOnce(() => new Promise(done => { resolve = done; }))
+    .mockResolvedValue({ files: [{ id: 303, revision: "current", overviewReady: true }] });
+  function Fixture({ visible }) {
+    useThumbnailEvents();
+    return visible ? <ThumbnailImage file={303} overview /> : null;
+  }
+  await act(async () => root.render(<Fixture visible />));
+  await act(async () => jest.advanceTimersByTime(0));
+  await act(async () => root.render(<Fixture visible={false} />));
+  await act(async () => root.render(<Fixture visible />));
+  await act(async () => resolve({ files: [{ id: 303, revision: "obsolete", overviewReady: true }] }));
+  expect(container.querySelector("img")).toBeNull();
+  await act(async () => jest.runOnlyPendingTimers());
+  expect(container.querySelector("img").getAttribute("src")).toContain("?v=current");
+});
+
+test("transient image failures retry the same cache URL a bounded number of times", async () => {
+  await act(async () => root.render(<ThumbnailImage file={{ id: 401, thumbnail_path: "cache" }} />));
+  const url = container.querySelector("img").getAttribute("src");
+  for (const delay of [1000, 2000]) {
+    await act(async () => container.querySelector("img").dispatchEvent(new Event("error")));
+    expect(container.querySelector("img")).toBeNull();
+    await act(async () => jest.advanceTimersByTime(delay));
+    expect(container.querySelector("img").getAttribute("src")).toBe(url);
+  }
+  await act(async () => container.querySelector("img").dispatchEvent(new Event("error")));
+  await act(async () => jest.advanceTimersByTime(10000));
+  expect(container.querySelector("img")).toBeNull();
+  await emit("thumbnails-ready", [{ id: 401, revision: "replaced", overviewReady: true }]);
+  expect(container.querySelector("img").getAttribute("src")).toContain("?v=replaced");
+});
+
+test("an empty readiness check does not discard a valid in-flight repair snapshot", async () => {
+  let readiness, priority;
+  invoke.mockImplementation(channel => new Promise(resolve => {
+    if (channel === "thumbnail-readiness") readiness = resolve;
+    if (channel === "thumbnail-prioritize") priority = resolve;
+  }));
+  await act(async () => root.render(<><ThumbnailImage file={501} /><ThumbnailImage file={501} overview /></>));
+  await act(async () => jest.advanceTimersByTime(200));
+  await act(async () => readiness({ files: [] }));
+  await act(async () => priority({ files: [{ id: 501, revision: "repaired", overviewReady: true }] }));
+  expect([...container.querySelectorAll("img")].every(img => img.getAttribute("src").includes("?v=repaired"))).toBe(true);
+  expect(container.querySelectorAll("img")).toHaveLength(2);
 });
 
 test("aggregate refreshes coalesce a continuous stream without postponing forever", async () => {
