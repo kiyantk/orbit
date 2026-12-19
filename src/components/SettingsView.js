@@ -24,6 +24,7 @@ import ThumbnailStatus from "./ThumbnailStatus";
 import Popup from "./Popup";
 import ConfirmPopup from "./ConfirmPopup";
 import useStorageUsage from "../useStorageUsage";
+import StartupSetting from "./StartupSetting";
 import {
   DEFAULT_PREVIEW_METADATA_FIELDS,
   PREVIEW_METADATA_FIELDS,
@@ -2222,6 +2223,7 @@ const SettingsView = ({
                   <option value="glacier">Glacier</option>
                 </select>
               </SettingsRow>
+              <StartupSetting />
               <SettingsRow>
                 <button
                   className="settings-normal-button"

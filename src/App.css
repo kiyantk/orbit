@@ -1711,14 +1711,16 @@ select:focus {
 }
 
 .calendar-layout {
-  display: block;
+  display: flex;
+  flex-direction: column;
+  gap: 20px;
   width: 100%;
   height: calc(100% - 26px);
   overflow-x: auto;
 }
 
 .calendar-heatmap {
-  flex: 4; /* 80% */
+  flex: none;
   background: var(--color-surface-raised);
   padding: 16px;
   border-radius: 8px;
@@ -1727,15 +1729,14 @@ select:focus {
 }
 
 .calendar-streaks {
-  flex: 1; /* 20% */
-  background: var(--color-surface-raised);
-  padding: 16px;
-  border-radius: 8px;
+  flex: 1;
   width: 450px;
+  min-height: 220px;
+  max-height: 680px;
 }
 
-.calendar-streaks .stats-card {
-  max-height: 600px;
+.calendar-streaks .stats-card-wrapper {
+  box-sizing: border-box;
 }
 
 .calendar-streaks table {

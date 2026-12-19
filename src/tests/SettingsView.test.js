@@ -30,6 +30,7 @@ beforeEach(() => {
   invoke = jest.fn(async (channel) => {
     if (channel === "get-settings") return settings;
     if (channel === "save-settings") return { success: true };
+    if (channel === "get-startup-settings") return { supported: true, openOnStartup: false };
     if (channel === "location:get-status") return { total: 0, done: 0, resource: { state: "download-required" } };
     if (channel === "get-storage-usage-state") {
       expect(handlers.get("storage-usage-updated")?.size).toBeGreaterThan(0);
@@ -64,6 +65,54 @@ async function emit(state) {
   cached = state;
   await act(async () => handlers.get("storage-usage-updated")?.forEach((handler) => handler(state)));
 }
+
+test("startup defaults off and saves both checkbox states through its dedicated IPC", async () => {
+  const pending = deferred();
+  const baseInvoke = invoke.getMockImplementation();
+  invoke.mockImplementation((channel, enabled) => channel === "set-open-on-startup"
+    ? enabled ? pending.promise : Promise.resolve({ success: true, supported: true, openOnStartup: false })
+    : baseInvoke(channel));
+  await renderSettings("App");
+  const checkbox = container.querySelector("#open-on-startup");
+  expect(container.querySelector('label[for="open-on-startup"]').textContent).toBe("Open on startup");
+  expect(checkbox.checked).toBe(false);
+  expect(checkbox.disabled).toBe(false);
+  await act(async () => checkbox.click());
+  expect(checkbox.disabled).toBe(true);
+  expect(invoke).toHaveBeenCalledWith("set-open-on-startup", true);
+  await act(async () => pending.resolve({ success: true, supported: true, openOnStartup: true }));
+  expect(checkbox.checked).toBe(true);
+  await act(async () => checkbox.click());
+  expect(invoke).toHaveBeenCalledWith("set-open-on-startup", false);
+  expect(checkbox.checked).toBe(false);
+});
+
+test("startup reads the OS state and preserves it when a change fails", async () => {
+  const baseInvoke = invoke.getMockImplementation();
+  invoke.mockImplementation((channel) => {
+    if (channel === "get-startup-settings") return Promise.resolve({ supported: true, openOnStartup: true });
+    if (channel === "set-open-on-startup") return Promise.resolve({ success: false, error: "Access denied" });
+    return baseInvoke(channel);
+  });
+  await renderSettings("App");
+  const checkbox = container.querySelector("#open-on-startup");
+  expect(checkbox.checked).toBe(true);
+  await act(async () => checkbox.click());
+  expect(checkbox.checked).toBe(true);
+  expect(checkbox.disabled).toBe(false);
+  expect(container.querySelector('[role="alert"]').textContent).toBe("Access denied");
+});
+
+test("startup is disabled with an explanation when unsupported", async () => {
+  const baseInvoke = invoke.getMockImplementation();
+  invoke.mockImplementation((channel) => channel === "get-startup-settings"
+    ? Promise.resolve({ supported: false, openOnStartup: false, reason: "Available in the installed app." })
+    : baseInvoke(channel));
+  await renderSettings("App");
+  expect(container.querySelector("#open-on-startup").disabled).toBe(true);
+  expect(container.textContent).toContain("Available in the installed app.");
+  expect(calls("set-open-on-startup")).toHaveLength(0);
+});
 
 test("defaults to Mobile mosaic layout and saves each width choice", async () => {
   const applySettings = jest.fn();

@@ -42,6 +42,8 @@ const { StorageUsageService } = requireAppModule("services/storage/storage-usage
 const { ProgressSnapshotService } = requireAppModule("services/progress/progress-snapshot-service");
 const { registerStorageUsageHandlers } = requireAppModule("services/storage/storage-usage-ipc");
 const { DatabaseMaintenance } = requireAppModule("services/database/database-maintenance");
+const { registerStartupSettingsHandlers } = requireAppModule("services/shared/startup-settings");
+registerStartupSettingsHandlers({ app, ipcMain });
 const { DatabaseCheckpointService } = requireAppModule("services/database/database-checkpoint-service");
 const { verifySqliteRuntime } = requireAppModule("services/database/database-policy");
 const databaseMaintenance = new DatabaseMaintenance();
