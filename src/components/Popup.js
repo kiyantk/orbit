@@ -26,7 +26,7 @@ const PopupButton = ({ label, onClick, disabled, kind = "primary", style }) => (
  * Shared popup/modal shell.
  * Props:
  *  - title, titleIcon (optional logo image next to title)
- *  - width, height, minWidth, maxHeight — passed straight to the card style
+ *  - width, height, minWidth, maxWidth, maxHeight — passed straight to the card style
  *  - contentWidth — width of the inner body column (default 400, matches old .welcome-popup-content)
  *  - actions — [{ label, onClick, disabled, kind: "primary" | "secondary" | "danger", style }]
  *  - footer — fully custom footer node, overrides `actions`
@@ -37,6 +37,7 @@ const Popup = ({
   width = "40%",
   height,
   minWidth,
+  maxWidth,
   maxHeight,
   contentWidth = "90%",
   children,
@@ -49,7 +50,7 @@ const Popup = ({
 
   return (
     <div className="welcome-popup-overlay">
-      <div className="welcome-popup" style={{ width, height, minWidth, maxHeight }}>
+      <div className="welcome-popup" style={{ width, height, minWidth, maxWidth, maxHeight }}>
         <div className="welcome-popup-top">
           <div className="welcome-popup-inline">
             {titleIcon && <img className="welcome-popup-icon" src={titleIcon} alt="" />}

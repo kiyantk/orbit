@@ -8,6 +8,7 @@ import {
   faVolumeUp,
   faXmark,
   faExpand,
+  faSliders,
 } from "@fortawesome/free-solid-svg-icons";
 import { MapContainer, TileLayer, Marker } from "react-leaflet";
 import "leaflet/dist/leaflet.css";
@@ -15,6 +16,7 @@ import L from "leaflet";
 import TagPill from "./TagPill";
 import PeopleMetadata from "./PeopleMetadata";
 import { isPreviewMetadataFieldVisible } from "./previewMetadata";
+import PhotoEditor from "./photo-editor/PhotoEditor";
 
 delete L.Icon.Default.prototype._getIconUrl;
 L.Icon.Default.mergeOptions({
@@ -259,6 +261,8 @@ export default function PreviewPanel({
   const [currentTime, setCurrentTime] = useState(0);
   const [isSeeking, setIsSeeking] = useState(false);
   const [isFullscreen, setIsFullscreen] = useState(false);
+  const [editorOpen, setEditorOpen] = useState(false);
+  const editButtonRef = useRef(null);
   const [isLoading, setIsLoading] = useState(true);
   const [isFullscreenMediaLoading, setIsFullscreenMediaLoading] =
     useState(true);
@@ -566,6 +570,7 @@ export default function PreviewPanel({
 
   useEffect(() => {
     const handleKeyDown = (e) => {
+      if (editorOpen) return;
       const tag = document.activeElement?.tagName;
       if (tag === "INPUT" || tag === "TEXTAREA") return;
       if (e.key === "Escape" && isFullscreen) {
@@ -581,7 +586,7 @@ export default function PreviewPanel({
     };
     document.addEventListener("keydown", handleKeyDown);
     return () => document.removeEventListener("keydown", handleKeyDown);
-  }, [isFullscreen, isPlaying]);
+  }, [isFullscreen, isPlaying, editorOpen]);
 
   // ── Fullscreen trigger from parent ─────────────────────────────────────────
 
@@ -1040,12 +1045,19 @@ export default function PreviewPanel({
       {/* ── Fullscreen overlay ── */}
       {isFullscreen && (
         <div className="fullscreen-overlay" onClick={closeFullscreen}>
+          {editorOpen && <PhotoEditor item={item} onClose={() => { setEditorOpen(false); requestAnimationFrame(() => editButtonRef.current?.focus()); }} />}
           <div
             className="fullscreen-content"
           >
             <button className="fullscreen-close" onClick={closeFullscreen}>
               <FontAwesomeIcon icon={faXmark} />
             </button>
+            {!isVideo && selectedItemAvailable !== false && !mediaUnavailable && /\.(jpe?g|png|webp|bmp|tiff?|hei[cf]|dng|cr2|nef|arw|orf|rw2|raw|raf|pef|srw|x3f|kdc|dcr|mrw|erf|3fr|mef|rwl|iiq)$/i.test(item.path) && (
+              <button ref={editButtonRef} className="fullscreen-close fullscreen-edit" aria-label="Edit photo" title="Edit photo"
+                onClick={e => { e.stopPropagation(); setEditorOpen(true); }}>
+                <FontAwesomeIcon icon={faSliders} />
+              </button>
+            )}
 
             {isVideo ? (
               <div

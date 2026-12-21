@@ -92,6 +92,9 @@ function getThemeName(theme) {
 }
 
 const App = () => {
+  useEffect(() => window.electron?.ipcRenderer?.on?.("check-unsaved-changes", () => {
+    if (!document.querySelector(".photo-editor")) window.electron.photoEditor?.confirmWindowClose();
+  }), []);
   useThumbnailEvents();
   const [settings, setSettings] = useState(null);
   const [showWelcomePopup, setShowWelcomePopup] = useState(false);

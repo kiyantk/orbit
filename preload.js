@@ -11,6 +11,17 @@ const getChannelListeners = (channel) => {
 };
 
 contextBridge.exposeInMainWorld("electron", {
+  photoEditor: {
+    open: id => ipcRenderer.invoke("photo-editor:open", { id }),
+    begin: data => ipcRenderer.invoke("photo-editor:begin", data),
+    chunk: data => ipcRenderer.invoke("photo-editor:chunk", data),
+    nextTile: data => ipcRenderer.invoke("photo-editor:next-tile", data),
+    putTile: data => ipcRenderer.invoke("photo-editor:put-tile", data),
+    finish: data => ipcRenderer.invoke("photo-editor:finish", data),
+    cancel: token => ipcRenderer.invoke("photo-editor:cancel", { token }),
+    close: token => ipcRenderer.invoke("photo-editor:close", { token }),
+    confirmWindowClose: () => ipcRenderer.invoke("photo-editor:confirm-window-close"),
+  },
   ipcRenderer: {
     invoke: (channel, data) => ipcRenderer.invoke(channel, data),
     send: (channel, data) => ipcRenderer.send(channel, data),

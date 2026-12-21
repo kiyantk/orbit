@@ -263,7 +263,10 @@ body {
   overflow-x: hidden;
 
   z-index: 999;
+}
 
+.action-panel,
+.editor-preview-info {
   border-radius: var(--glass-radius);
 
   background: var(--color-glass-background) padding-box;
@@ -286,10 +289,11 @@ body {
     0 4px 12px var(--color-shadow);
 }
 
-.action-panel-content {
+.action-panel-content,
+.editor-preview-info-content {
     overflow-x: auto;
     overflow-y: hidden;
-    padding: var(--glass-padding);
+    padding: 4px var(--glass-padding);
     background: color-mix(in srgb, var(--color-app-background) 45%, transparent);
 }
 

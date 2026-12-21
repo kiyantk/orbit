@@ -38,6 +38,12 @@ const { ensureThumbnailSchema, ensureThumbnailJob } = requireAppModule("services
 const { createVisualAssetHandler } = requireAppModule("services/thumbnails/thumbnail-protocol");
 const { BackupService } = requireAppModule("services/backup/backup-service");
 const { registerBackupHandlers } = requireAppModule("services/backup/backup-ipc");
+const { EditorService } = requireAppModule("services/photo-editor/editor-service");
+const { registerEditorHandlers } = requireAppModule("services/photo-editor/editor-ipc");
+let readViewerHeic;
+let stopViewerHeic = async () => {};
+const photoEditorService = new EditorService({ viewerHeic: filePath => readViewerHeic(filePath) });
+let editorWindowCloseAllowed = false;
 const { StorageUsageService } = requireAppModule("services/storage/storage-usage-service");
 const { ProgressSnapshotService } = requireAppModule("services/progress/progress-snapshot-service");
 const { registerStorageUsageHandlers } = requireAppModule("services/storage/storage-usage-ipc");
@@ -284,6 +290,7 @@ app.whenReady().then(async () => {
   });
 
   mainWindow.on("close", (event) => {
+    if (editorWindowCloseAllowed || shutdownStarted) return;
     event.preventDefault();
     mainWindow.webContents.send("check-unsaved-changes");
   });
@@ -305,6 +312,13 @@ app.whenReady().then(async () => {
     next();
   });
 
+  appServer.get("/photo-editor/:token/:name", (req, res) => {
+    const asset = photoEditorService.asset(req.params.token, req.params.name);
+    if (!asset) return res.sendStatus(404);
+    res.setHeader("Cache-Control", "no-store");
+    res.sendFile(asset);
+  });
+
   const heicCache = new Map();
   const HEIC_CACHE_MAX = 15;
   let activeWorkers = 0;
@@ -312,84 +326,85 @@ app.whenReady().then(async () => {
   const prefetchQueue = [];
   const activeWorkerMap = new Map();
 
+  const heicReaders = new Map();
+  let heicStopped = false;
+
   function decodeHeic(filePath) {
+    if (heicStopped) return Promise.reject(new Error("HEIC service stopped."));
     if (heicCache.has(filePath)) return heicCache.get(filePath);
-
-    if (heicCache.size >= HEIC_CACHE_MAX) {
-      heicCache.delete(heicCache.keys().next().value);
-    }
-
+    if (heicCache.size >= HEIC_CACHE_MAX) heicCache.delete(heicCache.keys().next().value);
     const promise = new Promise((resolve, reject) => {
       const run = () => {
         activeWorkers++;
-        const worker = new Worker(path.join(__dirname, "services/thumbnails/heic-worker.js"), {
-          workerData: { filePath },
-        });
+        let worker;
+        try { worker = new Worker(path.join(__dirname, "services/thumbnails/heic-worker.js"), { workerData: { filePath } }); }
+        catch (error) {
+          activeWorkers--;
+          reject(error);
+          if (prefetchQueue.length) prefetchQueue.shift()();
+          return;
+        }
         activeWorkerMap.set(filePath, worker);
-
-        worker.on("message", (msg) => {
+        let settled = false;
+        const finish = (error, buffer) => {
+          if (settled) return;
+          settled = true;
           activeWorkers--;
-          activeWorkerMap.delete(filePath);
-          if (prefetchQueue.length > 0) prefetchQueue.shift()();
-          if (msg.success) {
-            resolve(
-              Buffer.from(
-                msg.buffer,
-                msg.byteOffset ?? 0,
-                msg.byteLength ?? msg.buffer.byteLength,
-              ),
-            );
-          }
-          else reject(new Error(msg.error));
+          if (activeWorkerMap.get(filePath) === worker) activeWorkerMap.delete(filePath);
+          if (prefetchQueue.length) prefetchQueue.shift()();
+          if (error) reject(error); else resolve(buffer);
+        };
+        worker.cancelDecode = () => finish(new Error("HEIC prefetch cancelled."));
+        worker.once("message", msg => {
+          if (!msg.success) return finish(new Error(msg.error));
+          finish(null, Buffer.from(msg.buffer, msg.byteOffset ?? 0, msg.byteLength ?? msg.buffer.byteLength));
         });
-        worker.on("error", (err) => {
-          activeWorkers--;
-          activeWorkerMap.delete(filePath);
-          if (prefetchQueue.length > 0) prefetchQueue.shift()();
-          reject(err);
-        });
+        worker.once("error", error => finish(error));
+        worker.once("exit", code => finish(new Error(`HEIC worker stopped (${code}).`)));
       };
-
-      if (activeWorkers < MAX_WORKERS) {
-        run();
-      } else {
-        run.filePath = filePath;
-        prefetchQueue.push(run);
-      }
+      run.filePath = filePath;
+      run.cancelDecode = () => reject(new Error("HEIC prefetch cancelled."));
+      if (activeWorkers < MAX_WORKERS) run();
+      else if (heicReaders.has(filePath)) prefetchQueue.unshift(run);
+      else prefetchQueue.push(run);
     });
-
-    promise.catch(() => heicCache.delete(filePath));
+    promise.catch(() => { if (heicCache.get(filePath) === promise) heicCache.delete(filePath); });
     heicCache.set(filePath, promise);
     return promise;
   }
 
-  function getSettings() {
-    try {
-      return JSON.parse(fs.readFileSync(configPath, "utf8"));
-    } catch {
-      return defaultConfig;
+  // Both the viewer and editor retain the same full-resolution response. Hover
+  // cancellation must not kill a conversion an open image/editor is consuming.
+  readViewerHeic = async filePath => {
+    heicReaders.set(filePath, (heicReaders.get(filePath) || 0) + 1);
+    const queued = prefetchQueue.findIndex(job => job.filePath === filePath);
+    if (queued > 0) prefetchQueue.unshift(prefetchQueue.splice(queued, 1)[0]);
+    try { return await decodeHeic(filePath); }
+    finally {
+      const count = heicReaders.get(filePath) - 1;
+      if (count) heicReaders.set(filePath, count); else heicReaders.delete(filePath);
     }
-  }
+  };
+  stopViewerHeic = async () => {
+    heicStopped = true;
+    for (const queued of prefetchQueue.splice(0)) queued.cancelDecode();
+    const workers = [...activeWorkerMap.values()];
+    for (const worker of workers) worker.cancelDecode();
+    await Promise.all(workers.map(worker => worker.terminate()));
+    heicCache.clear();
+  };
 
   appServer.get("/cancel-heic/*", (req, res) => {
-    const filePath = applyDriveLetterMap(
-      decodeURIComponent(req.path.replace("/cancel-heic/", "")),
-      getDriveLetterMap(),
-    );
-
+    const filePath = applyDriveLetterMap(decodeURIComponent(req.path.replace("/cancel-heic/", "")), getDriveLetterMap());
+    if (heicReaders.has(filePath)) return res.sendStatus(204);
     const worker = activeWorkerMap.get(filePath);
     if (worker) {
+      worker.cancelDecode();
       worker.terminate();
-      activeWorkerMap.delete(filePath);
-      activeWorkers--;
-      heicCache.delete(filePath); // remove incomplete cache entry
-      if (prefetchQueue.length > 0) prefetchQueue.shift()(); // let next in queue run
     } else {
-      // Still in queue, just remove it
-      const idx = prefetchQueue.findIndex((fn) => fn.filePath === filePath);
-      if (idx !== -1) prefetchQueue.splice(idx, 1);
+      const index = prefetchQueue.findIndex(job => job.filePath === filePath);
+      if (index !== -1) prefetchQueue.splice(index, 1)[0].cancelDecode();
     }
-
     res.sendStatus(204);
   });
 
@@ -398,19 +413,10 @@ app.whenReady().then(async () => {
       decodeURIComponent(req.path.replace("/prefetch-heic/", "")),
       getDriveLetterMap(),
     );
-    if (fs.existsSync(filePath)) decodeHeic(filePath); // fire and forget, starts caching
+    if (fs.existsSync(filePath)) decodeHeic(filePath).catch(() => {}); // optional hover prefetch
     res.sendStatus(204);
   });
 
-  async function decodeHeicSimple(filePath) {
-    const inputBuffer = fs.readFileSync(filePath);
-    const heicImage = await heicDecode({ buffer: inputBuffer });
-    return sharp(heicImage.data, {
-      raw: { width: heicImage.width, height: heicImage.height, channels: 4 },
-    })
-      .jpeg({ quality: 80 })
-      .toBuffer();
-  }
 
   // Serve files from any path on disk
   appServer.get("/files/*", async (req, res) => {
@@ -446,15 +452,9 @@ app.whenReady().then(async () => {
     ];
 
     try {
-      if (ext === ".heic") {
-        const settings = getSettings();
-        if (settings.preloadHeic) {
-          const outputBuffer = await decodeHeic(filePath); // worker + cache path
-          return res.type("jpeg").send(outputBuffer);
-        } else {
-          const outputBuffer = await decodeHeicSimple(filePath); // old simple path
-          return res.type("jpeg").send(outputBuffer);
-        }
+      if (ext === ".heic" || ext === ".heif") {
+        const outputBuffer = await readViewerHeic(filePath);
+        return res.type("jpeg").send(outputBuffer);
       } else if (ext === ".tif" || ext === ".tiff") {
         const outputBuffer = await sharp(filePath)
           .jpeg({ quality: 80 })
@@ -6298,6 +6298,21 @@ registerBackupHandlers(ipcMain, {
   },
 });
 
+registerEditorHandlers({
+  ipcMain, service: photoEditorService, dialog, getWindow: () => mainWindow,
+  getPicturesPath: () => app.getPath('pictures'),
+  resolveSource: id => databaseMaintenance.run(() => {
+    const file = db.prepare("SELECT path, file_type FROM files WHERE id = ?").get(id);
+    if (!file || !file.file_type?.startsWith("image")) throw new Error("Image is unavailable.");
+    return applyDriveLetterMap(file.path, getDriveLetterMap());
+  }),
+});
+ipcMain.handle("photo-editor:confirm-window-close", event => {
+  if (event.sender !== mainWindow?.webContents || event.senderFrame !== event.sender.mainFrame) return;
+  editorWindowCloseAllowed = true;
+  app.quit();
+});
+
 databaseIpc.handle(
   "fetch-milestones",
   async (event, { excludeScreenCaptures = false } = {}) => {
@@ -6452,6 +6467,10 @@ let shutdownComplete = false;
 app.on("before-quit", async (event) => {
   if (shutdownComplete) return;
   event.preventDefault();
+  if (!editorWindowCloseAllowed && mainWindow && photoEditorService.sessions.size) {
+    mainWindow.webContents.send("check-unsaved-changes");
+    return;
+  }
   if (shutdownStarted) return;
   shutdownStarted = true;
   powerMonitor.removeListener("resume", resumeStorageUsage);
@@ -6463,6 +6482,7 @@ app.on("before-quit", async (event) => {
     const results = await Promise.allSettled([
       embeddingService?.stop(), locationService?.stop(), ocrService?.stop(), facialRecognitionService?.stop(),
       storageUsageService?.stop(), backupService?.stop(), progressSnapshotService?.stop(), thumbnailService?.stop(), exiftool.end(),
+      photoEditorService.stop(), stopViewerHeic(),
       checkpointDrain,
       ...progressSnapshotLoads.values(),
     ]);

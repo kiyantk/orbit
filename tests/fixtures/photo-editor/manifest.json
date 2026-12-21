@@ -1,0 +1,14 @@
+{
+  "origin": "Original synthetic colour/grey ramps generated for Orbit; no photographs or third-party assets.",
+  "generator": "python scripts/create-photo-editor-fixtures.py --48mp --24mp (pillow-heif required only for regeneration)",
+  "defaultRampDimensions": [64, 32],
+  "fixtures": {
+    "pq10.heic": "10-bit BT.2020 PQ grey ramp, including values above SDR reference white",
+    "hlg10.heic": "10-bit BT.2020 HLG grey ramp, including values above SDR reference white",
+    "p3-sdr.heic": "8-bit Display P3 sRGB-transfer colour patch and grey ramp; NCLX only, no ICC profile",
+    "p3-48mp.heic": "8064x6048 uniform Display P3 patch; small compressed file exercising full-resolution decode and preview preparation",
+    "p3-24mp.heic": "5712x4284 uniform Display P3 patch; repeated development-mode export, memory and React performance-track regression fixture",
+    "unaffected-controls.json": "Synthetic 32x8 RGBA GPU references captured before slider calibration, covering identity, exposure, brightness, contrast, saturation, sharpness, vignette and grain; regenerate only for intentional changes to these controls via node tests/photo-editor-adjustments-smoke.cjs --record-baseline",
+    "synthetic-dng.cjs": "In-memory generator for a project-owned uncompressed RGGB DNG, exercising dcraw's actual full-resolution TIFF conversion and byte-for-byte source integrity"
+  }
+}

@@ -9,12 +9,14 @@ const ConfirmPopup = ({
   cancelLabel = "No",
   danger = true,
   confirmButtonStyle,
+  maxWidth,
   onConfirm,
   onCancel,
 }) => (
   <Popup
     title={title}
     width="50%"
+    maxWidth={maxWidth}
     actions={[
       { label: cancelLabel, kind: "secondary", onClick: onCancel },
       {
